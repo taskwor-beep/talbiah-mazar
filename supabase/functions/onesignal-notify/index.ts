@@ -71,7 +71,7 @@ serve(async (req) => {
     const res = await fetch('https://onesignal.com/api/v1/notifications', {
       method: 'POST',
       headers: {
-        'Authorization': `Key ${ONESIGNAL_REST_API_KEY.startsWith('os_v2_app_') ? ONESIGNAL_REST_API_KEY : ONESIGNAL_REST_API_KEY}`,
+        'Authorization': `Key ${ONESIGNAL_REST_API_KEY}`,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify(payload)
