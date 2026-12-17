@@ -19,12 +19,17 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.webkit.JavascriptInterface;
 import org.json.JSONObject;
+import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
 import com.getcapacitor.BridgeActivity;
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.messaging.FirebaseMessaging;
 import com.onesignal.Continue;
 import com.onesignal.OneSignal;
+import com.onesignal.notifications.INotificationClickEvent;
+import com.onesignal.notifications.INotificationClickListener;
+import com.onesignal.notifications.INotificationLifecycleListener;
+import com.onesignal.notifications.INotificationWillDisplayEvent;
 
 public class MainActivity extends BridgeActivity {
 
@@ -33,6 +38,8 @@ public class MainActivity extends BridgeActivity {
     private static final String ONESIGNAL_APP_ID = "e1721f62-d261-4659-b205-28ca8e91c14c";
     private static final String PREFS_NAME = "mazar_prefs";
     private static volatile String cachedFcmToken = "";
+    private INotificationLifecycleListener fgListener;
+    private INotificationClickListener clickListener;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -100,12 +107,60 @@ public class MainActivity extends BridgeActivity {
         fetchAndCacheFcmToken();
     }
 
+    private void dispatchPushEventToWebView() {
+        try {
+            final String js = "window.dispatchEvent(new CustomEvent('mazar:push-received'));";
+            if (this.bridge != null && this.bridge.getWebView() != null) {
+                this.bridge.getWebView().post(() -> {
+                    if (this.bridge != null && this.bridge.getWebView() != null) {
+                        this.bridge.getWebView().evaluateJavascript(js, null);
+                    }
+                });
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private void initNativeOneSignal() {
         try {
             OneSignal.initWithContext(this, ONESIGNAL_APP_ID);
+
+            if (fgListener == null) {
+                fgListener = new INotificationLifecycleListener() {
+                    @Override
+                    public void onWillDisplay(@NonNull INotificationWillDisplayEvent event) {
+                        dispatchPushEventToWebView();
+                    }
+                };
+                OneSignal.getNotifications().addForegroundLifecycleListener(fgListener);
+            }
+
+            if (clickListener == null) {
+                clickListener = new INotificationClickListener() {
+                    @Override
+                    public void onClick(@NonNull INotificationClickEvent event) {
+                        dispatchPushEventToWebView();
+                    }
+                };
+                OneSignal.getNotifications().addClickListener(clickListener);
+            }
         } catch (Throwable t) {
             t.printStackTrace();
         }
+    }
+
+    @Override
+    public void onDestroy() {
+        try {
+            if (fgListener != null) {
+                OneSignal.getNotifications().removeForegroundLifecycleListener(fgListener);
+                fgListener = null;
+            }
+            if (clickListener != null) {
+                OneSignal.getNotifications().removeClickListener(clickListener);
+                clickListener = null;
+            }
+        } catch (Throwable ignored) {}
+        super.onDestroy();
     }
 
     private void fetchAndCacheFcmToken() {

@@ -122,6 +122,7 @@ serve(async (req) => {
       targetDriverId = null,
       targetRole = null,
       broadcastAll = false,
+      allowRoleFallback = false,
       targetUrl = '/',
       data = {},
     } = body;
@@ -145,8 +146,7 @@ serve(async (req) => {
       url: targetUrl || '/',
       data: data || {},
       priority: 10,
-      android_priority: 10,
-      android_channel_id: 'urgent_notification_channel',
+      existing_android_channel_id: 'urgent_notification_channel',
       android_accent_color: 'FFE65100',
       android_visibility: 1,
       small_icon: 'ic_stat_onesignal_default',
@@ -200,6 +200,10 @@ serve(async (req) => {
       if (targetDriverId) {
         tagFilters.push({ operator: 'OR' });
         tagFilters.push({ field: 'tag', key: 'driver_id', relation: '=', value: String(targetDriverId).trim() });
+      }
+      if (allowRoleFallback && targetRole) {
+        tagFilters.push({ operator: 'OR' });
+        tagFilters.push({ field: 'tag', key: 'role', relation: '=', value: String(targetRole).trim() });
       }
 
       const fallbackPayload: Record<string, any> = {

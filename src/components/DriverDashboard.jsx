@@ -6,7 +6,7 @@ import Footer from './Footer';
 import RideMap from './RideMap';
 import RideChatModal from './RideChatModal';
 import { playNewOrderAlert, playSuccessChime, playUrgentAlert, playCancelChime } from '../lib/sound';
-import { loginOneSignalUser, requestNotificationPermission, showExternalNotification, sendPushNotification } from '../lib/onesignal';
+import { loginOneSignalUser, requestNotificationPermission, showExternalNotification, sendPushNotification, notifyLocalTabs } from '../lib/onesignal';
 import { getReliablePosition } from '../lib/geo';
 import { hashPassword } from '../lib/auth';
 import { parseSarToDzd, dzdToSar } from '../lib/currency';
@@ -116,6 +116,118 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     }
   };
 
+  // Lightweight live sync of ONLY orders (active ride + pending requests)
+  const fetchLiveOrdersOnly = React.useCallback(async (targetDriverId = driverId) => {
+    const currentDriverId = targetDriverId;
+    if (!currentDriverId) return;
+
+    // 1. Check for active ride (driver_offered, accepted, picking_up, in_transit)
+    const { data: activeOrder } = await supabase.from('orders')
+      .select('*, users!orders_customer_id_fkey(full_name, phone_number)')
+      .eq('driver_id', currentDriverId)
+      .in('status', ['driver_offered', 'accepted', 'picking_up', 'in_transit'])
+      .limit(1)
+      .maybeSingle();
+
+    if (activeOrder) {
+      const prevActive = activeRideRef.current;
+      if (prevActive && prevActive.id === activeOrder.id && prevActive.status === 'driver_offered' && activeOrder.status === 'accepted') {
+        playSuccessChime();
+        const payText = activeOrder.payment_status === 'paid' ? 'مدفوع إلكترونياً عبر بطاقة' : 'نقداً عند السائق';
+        toast.success(`🎉 تم قبول عرضك من المعتمر! (${payText})`, { duration: 7000 });
+        showExternalNotification({
+          title: '🎉 تم قبول عرضك من المعتمر!',
+          message: `وافق المعتمر على عرضك (${payText})، توجه الآن لنقطة الانطلاق!`,
+          url: '/'
+        });
+      }
+
+      const newActiveRide = {
+        id: activeOrder.id,
+        customer_id: activeOrder.customer_id,
+        pickup: activeOrder.pickup_address,
+        dropoff: activeOrder.dropoff_address,
+        price: activeOrder.total_amount,
+        status: activeOrder.status,
+        lat: activeOrder.pickup_latitude,
+        lng: activeOrder.pickup_longitude,
+        dropoffLat: activeOrder.dropoff_latitude,
+        dropoffLng: activeOrder.dropoff_longitude,
+        customerName: activeOrder.users?.full_name,
+        customerPhone: activeOrder.users?.phone_number,
+        paymentMethod: activeOrder.payment_method || 'cash',
+        paymentStatus: activeOrder.payment_status || 'pending'
+      };
+      setActiveRide(newActiveRide);
+      activeRideRef.current = newActiveRide;
+      return;
+    }
+
+    if (activeRideRef.current && activeRideRef.current.status === 'driver_offered') {
+      const rejectedId = activeRideRef.current.id;
+      setRejectedOrders(prev => [...prev, rejectedId]);
+    } else if (activeRideRef.current && ['accepted', 'picking_up', 'in_transit'].includes(activeRideRef.current.status)) {
+      const previousActiveId = activeRideRef.current.id;
+      supabase.from('orders').select('status').eq('id', previousActiveId).maybeSingle().then(({ data: oCheck }) => {
+        if (oCheck?.status === 'cancelled') {
+          playCancelChime();
+          toast.error('⚠️ قام المعتمر بإلغاء المشوار.');
+        }
+      });
+    }
+    setActiveRide(null);
+    activeRideRef.current = null;
+
+    // 2. Fetch available pending / direct orders
+    const { data: pendingOrders } = await supabase.from('orders')
+      .select('*, users!orders_customer_id_fkey(phone_number)')
+      .in('status', ['pending', 'pending_driver_approval'])
+      .order('created_at', { ascending: false });
+
+    if (pendingOrders) {
+      const validOrders = pendingOrders.filter(o =>
+        !dismissedOrderIdsRef.current.includes(o.id) &&
+        (
+          (o.status === 'pending' && !o.driver_id) ||
+          (o.status === 'pending_driver_approval' && o.driver_id === currentDriverId)
+        )
+      );
+
+      // Alert driver cleanly on newly arrived foreground requests
+      if (hasInitializedOrdersRef.current) {
+        const newlyArrived = validOrders.filter(o => !knownOrderIdsRef.current.has(o.id));
+        if (newlyArrived.length > 0) {
+          const firstNew = newlyArrived[0];
+          if (firstNew.status === 'pending_driver_approval') {
+            playUrgentAlert();
+            toast('⭐ طلب مشوار مخصص موجه إليك مباشرة من المعتمر!', { icon: '⭐', duration: 7000 });
+          } else {
+            playNewOrderAlert();
+            toast('🔔 طلب توصيل جديد متاح بالقرب منك!', { icon: '🚗', duration: 6000 });
+          }
+        }
+      }
+      knownOrderIdsRef.current = new Set(validOrders.map(o => o.id));
+      hasInitializedOrdersRef.current = true;
+
+      setRequests(validOrders.map(o => ({
+        id: o.id,
+        customer_id: o.customer_id,
+        pickup: o.pickup_address,
+        dropoff: o.dropoff_address,
+        price: o.total_amount || 'قابل للتفاوض',
+        time: 'الآن',
+        lat: o.pickup_latitude,
+        lng: o.pickup_longitude,
+        isDirect: o.status === 'pending_driver_approval',
+        expectedStatus: o.status,
+        customerPhone: o.users?.phone_number
+      })));
+    } else {
+      setRequests([]);
+    }
+  }, [driverId]);
+
   const fetchDriverData = async () => {
     const targetUserId = propUserId || localStorage.getItem('userId');
     let userData = null;
@@ -197,109 +309,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       const { data: packagesData } = await supabase.from('driver_packages').select('*, package_steps(*)').eq('driver_id', currentDriverId);
       if (packagesData) setPackages(packagesData);
 
-      // Check for active ride (driver_offered, accepted, picking_up, in_transit)
-      const { data: activeOrder } = await supabase.from('orders')
-        .select('*, users!orders_customer_id_fkey(full_name, phone_number)')
-        .eq('driver_id', currentDriverId)
-        .in('status', ['driver_offered', 'accepted', 'picking_up', 'in_transit'])
-        .limit(1)
-        .maybeSingle();
-
-      if (activeOrder) {
-        const prevActive = activeRideRef.current;
-        if (prevActive && prevActive.id === activeOrder.id && prevActive.status === 'driver_offered' && activeOrder.status === 'accepted') {
-          playSuccessChime();
-          const payText = activeOrder.payment_status === 'paid' ? 'مدفوع إلكترونياً عبر بطاقة' : 'نقداً عند السائق';
-          toast.success(`🎉 تم قبول عرضك من المعتمر! (${payText})`, { duration: 7000 });
-          showExternalNotification({
-            title: '🎉 تم قبول عرضك من المعتمر!',
-            message: `وافق المعتمر على عرضك (${payText})، توجه الآن لنقطة الانطلاق!`,
-            url: '/'
-          });
-        }
-
-        const newActiveRide = {
-          id: activeOrder.id,
-          customer_id: activeOrder.customer_id,
-          pickup: activeOrder.pickup_address,
-          dropoff: activeOrder.dropoff_address,
-          price: activeOrder.total_amount,
-          status: activeOrder.status,
-          lat: activeOrder.pickup_latitude,
-          lng: activeOrder.pickup_longitude,
-          dropoffLat: activeOrder.dropoff_latitude,
-          dropoffLng: activeOrder.dropoff_longitude,
-          customerName: activeOrder.users?.full_name,
-          customerPhone: activeOrder.users?.phone_number,
-          paymentMethod: activeOrder.payment_method || 'cash',
-          paymentStatus: activeOrder.payment_status || 'pending'
-        };
-        setActiveRide(newActiveRide);
-        activeRideRef.current = newActiveRide;
-      } else {
-        if (activeRideRef.current && activeRideRef.current.status === 'driver_offered') {
-          const rejectedId = activeRideRef.current.id;
-          setRejectedOrders(prev => [...prev, rejectedId]);
-        } else if (activeRideRef.current && ['accepted', 'picking_up', 'in_transit'].includes(activeRideRef.current.status)) {
-          const previousActiveId = activeRideRef.current.id;
-          supabase.from('orders').select('status').eq('id', previousActiveId).maybeSingle().then(({ data: oCheck }) => {
-            if (oCheck?.status === 'cancelled') {
-              playCancelChime();
-              toast.error('⚠️ قام المعتمر بإلغاء المشوار.');
-            }
-          });
-        }
-        setActiveRide(null);
-        activeRideRef.current = null;
-        
-        const { data: pendingOrders } = await supabase.from('orders')
-          .select('*, users!orders_customer_id_fkey(phone_number)')
-          .in('status', ['pending', 'pending_driver_approval'])
-          .order('created_at', { ascending: false });
-        
-        if (pendingOrders) {
-          const validOrders = pendingOrders.filter(o =>
-            !dismissedOrderIdsRef.current.includes(o.id) &&
-            (
-              (o.status === 'pending' && !o.driver_id) ||
-              (o.status === 'pending_driver_approval' && o.driver_id === currentDriverId)
-            )
-          );
-
-          // Alert driver cleanly on newly arrived foreground requests
-          if (hasInitializedOrdersRef.current) {
-            const newlyArrived = validOrders.filter(o => !knownOrderIdsRef.current.has(o.id));
-            if (newlyArrived.length > 0) {
-              const firstNew = newlyArrived[0];
-              if (firstNew.status === 'pending_driver_approval') {
-                playUrgentAlert();
-                toast('⭐ طلب مشوار مخصص موجه إليك مباشرة من المعتمر!', { icon: '⭐', duration: 7000 });
-              } else {
-                playNewOrderAlert();
-                toast('🔔 طلب توصيل جديد متاح بالقرب منك!', { icon: '🚗', duration: 6000 });
-              }
-            }
-          }
-          knownOrderIdsRef.current = new Set(validOrders.map(o => o.id));
-          hasInitializedOrdersRef.current = true;
-
-          setRequests(validOrders.map(o => ({
-            id: o.id,
-            customer_id: o.customer_id,
-            pickup: o.pickup_address,
-            dropoff: o.dropoff_address,
-            price: o.total_amount || 'قابل للتفاوض',
-            time: 'الآن',
-            lat: o.pickup_latitude,
-            lng: o.pickup_longitude,
-            isDirect: o.status === 'pending_driver_approval',
-            expectedStatus: o.status,
-            customerPhone: o.users?.phone_number
-          })));
-        } else {
-          setRequests([]);
-        }
-      }
+      await fetchLiveOrdersOnly(currentDriverId);
 
       // Fetch completed orders for wallet and stats
       const { data: completedOrders } = await supabase.from('orders')
@@ -333,28 +343,65 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     }
   };
 
-  // Event-Driven & Visibility Sync (ZERO setInterval, ZERO Realtime!)
+  // Event-Driven, Cross-Tab Broadcast & Foreground-Only Orders Sync (ZERO Realtime, ZERO GPS uploads!)
   useEffect(() => {
     if (!driverId || !isOnline) return;
 
+    let cancelled = false;
+    let syncTimerId = null;
+    let broadcastChannel = null;
+
+    const scheduleNextSync = () => {
+      if (syncTimerId) clearTimeout(syncTimerId);
+      if (cancelled || activeTab !== 'home' || document.visibilityState !== 'visible') return;
+      syncTimerId = setTimeout(async () => {
+        if (cancelled || activeTab !== 'home' || document.visibilityState !== 'visible') return;
+        await fetchLiveOrdersOnly(driverId);
+        scheduleNextSync();
+      }, 10000);
+    };
+
     const handleResumeOrPush = () => {
       if (document.visibilityState === 'visible') {
-        fetchDriverData();
+        fetchLiveOrdersOnly(driverId);
+        scheduleNextSync();
+      } else if (syncTimerId) {
+        clearTimeout(syncTimerId);
+        syncTimerId = null;
       }
     };
 
+    const handlePush = () => {
+      fetchLiveOrdersOnly(driverId);
+    };
+
     fetchDriverData();
+    scheduleNextSync();
+
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        broadcastChannel = new BroadcastChannel('mazar-sync');
+        broadcastChannel.onmessage = () => {
+          fetchLiveOrdersOnly(driverId);
+        };
+      }
+    } catch (_) {}
 
     document.addEventListener('visibilitychange', handleResumeOrPush);
     window.addEventListener('focus', handleResumeOrPush);
-    window.addEventListener('mazar:push-received', fetchDriverData);
+    window.addEventListener('mazar:push-received', handlePush);
 
     return () => {
+      cancelled = true;
+      if (syncTimerId) clearTimeout(syncTimerId);
+      if (broadcastChannel) {
+        try { broadcastChannel.close(); } catch (_) {}
+      }
       document.removeEventListener('visibilitychange', handleResumeOrPush);
       window.removeEventListener('focus', handleResumeOrPush);
-      window.removeEventListener('mazar:push-received', fetchDriverData);
+      window.removeEventListener('mazar:push-received', handlePush);
     };
-  }, [driverId, isOnline]);
+  }, [driverId, isOnline, activeTab, fetchLiveOrdersOnly]);
 
   const addOffer = async (e) => {
     e.preventDefault();
@@ -502,6 +549,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           targetUrl: '/'
         }).catch(console.error);
       }
+      notifyLocalTabs('order-updated', { orderId: ride.id });
       fetchDriverData();
     }
   };
@@ -558,6 +606,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
             targetUrl: '/'
           }).catch(console.error);
         }
+        notifyLocalTabs('order-updated', { orderId: pricePrompt.id });
         setPricePrompt(null);
         setNewOfferPrice('');
         fetchDriverData();
@@ -600,6 +649,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     }
 
     await supabase.from('orders').update({ status: 'cancelled' }).eq('id', id);
+    notifyLocalTabs('order-updated', { orderId: id });
     fetchDriverData();
     toast.error('تم الاعتذار عن الطلب المباشر');
     if (customerId) {
@@ -640,6 +690,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           targetUrl: '/'
         }).catch(console.error);
       }
+      notifyLocalTabs('order-updated', { orderId: activeRide.id });
       fetchDriverData();
     } else {
       toast.error('حدث خطأ: ' + error.message, { id: 'status-update' });
@@ -681,6 +732,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
         targetUrl: '/',
         data: { orderId: activeRide.id, type: 'trip_started' }
       }).catch(() => {});
+      notifyLocalTabs('order-updated', { orderId: activeRide.id });
       fetchDriverData();
     } else {
       toast.error('حدث خطأ: ' + error.message, { id: 'status-update' });
@@ -717,6 +769,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
             targetUrl: '/'
           }).catch(console.error);
         }
+        notifyLocalTabs('order-updated', { orderId: cancellingId });
         fetchDriverData();
       } else {
         toast.error('خطأ: ' + error.message, { id: 'cancel-ride' });
@@ -736,6 +789,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           targetUrl: '/'
         }).catch(console.error);
       }
+      notifyLocalTabs('order-updated', { orderId: cancellingId });
       fetchDriverData();
     } else {
       toast.error('خطأ: ' + error.message, { id: 'cancel-ride' });
@@ -768,6 +822,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           targetUrl: '/'
         }).catch(console.error);
       }
+      notifyLocalTabs('order-updated', { orderId: finishedId });
     }
     toast.success('تم إنهاء الرحلة بنجاح. تم تسجيل الأرباح في محفظتك 💰');
     fetchDriverData();

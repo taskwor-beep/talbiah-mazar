@@ -45,8 +45,8 @@ serve(async (req) => {
       },
       url: targetUrl,
       data: data,
-      // Principle 3: Match Android 8.0+ / 13+ Notification Channel with IMPORTANCE_HIGH
-      android_channel_id: 'default_notification_channel',
+      // Principle 3: Match Android 8.0+ / 13+ Notification Channel created natively in MainActivity.java
+      existing_android_channel_id: 'default_notification_channel',
       // Principle 4: Highest priority delivery for killed/background states (FCM High Priority)
       priority: 10,
       android_accent_color: 'FFE65100', // Premium Orange Mazar brand color

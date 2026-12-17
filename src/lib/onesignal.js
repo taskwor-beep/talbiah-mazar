@@ -301,6 +301,20 @@ export async function showExternalNotification({
 }
 
 /**
+ * Notify other open tabs in the same browser immediately (zero network cost)
+ */
+export function notifyLocalTabs(eventType = 'order-updated', detail = {}) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel('mazar-sync');
+      ch.postMessage({ type: eventType, detail, timestamp: Date.now() });
+      ch.close();
+    }
+  } catch (_) {}
+}
+
+/**
  * 6. Server-to-Device Push Dispatcher (Strictly via Supabase Edge Function `send-push`)
  * Zero client-side OneSignal REST API calls!
  */
@@ -312,10 +326,11 @@ export async function sendPushNotification({
   userIds = null,
   targetDriverId = null,
   broadcastAll = false,
+  allowRoleFallback = false,
   targetUrl = '/',
   data = {},
 }) {
-  // Enforce strict isolation: never fall back to role broadcast when targeting a specific user or driver
+  // Enforce strict isolation: never fall back to role broadcast when targeting a specific user or driver unless explicitly requested
   const hasSpecificTarget = !!(targetUserId || (Array.isArray(userIds) && userIds.length > 0) || targetDriverId);
 
   try {
@@ -326,8 +341,9 @@ export async function sendPushNotification({
         targetUserId: targetUserId ? String(targetUserId).trim() : null,
         userIds: Array.isArray(userIds) ? userIds.map((id) => String(id).trim()).filter(Boolean) : null,
         targetDriverId: targetDriverId ? String(targetDriverId).trim() : null,
-        targetRole: hasSpecificTarget ? null : targetRole,
+        targetRole: (hasSpecificTarget && !allowRoleFallback) ? null : targetRole,
         broadcastAll: !!broadcastAll,
+        allowRoleFallback: !!allowRoleFallback,
         targetUrl: targetUrl || '/',
         data: data || {},
       },

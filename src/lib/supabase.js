@@ -7,4 +7,5 @@ const DEFAULT_SUPABASE_ANON_KEY =
 const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || DEFAULT_SUPABASE_URL).trim();
 const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY).trim();
 
+export const SUPABASE_URL = supabaseUrl;
 export const supabase = createClient(supabaseUrl, supabaseAnonKey);

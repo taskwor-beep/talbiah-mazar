@@ -7,12 +7,12 @@ import {
   Pencil, Save, X, Mail, Star, FileText
 } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { supabase } from '../lib/supabase';
+import { supabase, SUPABASE_URL } from '../lib/supabase';
 import Footer from './Footer';
 import RideMap from './RideMap';
 import RideChatModal from './RideChatModal';
 import { playNewOrderAlert, playSuccessChime, playCancelChime } from '../lib/sound';
-import { loginOneSignalUser, isNativePlatform, requestNotificationPermission, sendPushNotification, showExternalNotification } from '../lib/onesignal';
+import { loginOneSignalUser, isNativePlatform, requestNotificationPermission, sendPushNotification, showExternalNotification, notifyLocalTabs } from '../lib/onesignal';
 import { DESTINATIONS_DB } from '../lib/destinations';
 import { getReliablePosition } from '../lib/geo';
 import { parseSarToDzd, dzdToSar } from '../lib/currency';
@@ -685,22 +685,59 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
   useEffect(() => {
     if (!currentOrderId) return;
 
+    let cancelled = false;
+    let syncTimerId = null;
+    let broadcastChannel = null;
+
+    const scheduleNextSync = () => {
+      if (syncTimerId) clearTimeout(syncTimerId);
+      if (cancelled || document.visibilityState !== 'visible') return;
+      syncTimerId = setTimeout(async () => {
+        if (cancelled || document.visibilityState !== 'visible') return;
+        await syncActiveOrderAndDriver();
+        scheduleNextSync();
+      }, 8000);
+    };
+
     const handleResumeOrPush = () => {
       if (document.visibilityState === 'visible') {
         syncActiveOrderAndDriver();
+        scheduleNextSync();
+      } else if (syncTimerId) {
+        clearTimeout(syncTimerId);
+        syncTimerId = null;
       }
     };
 
+    const handlePush = () => {
+      syncActiveOrderAndDriver();
+    };
+
     syncActiveOrderAndDriver();
+    scheduleNextSync();
+
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        broadcastChannel = new BroadcastChannel('mazar-sync');
+        broadcastChannel.onmessage = () => {
+          syncActiveOrderAndDriver();
+        };
+      }
+    } catch (_) {}
 
     document.addEventListener('visibilitychange', handleResumeOrPush);
     window.addEventListener('focus', handleResumeOrPush);
-    window.addEventListener('mazar:push-received', syncActiveOrderAndDriver);
+    window.addEventListener('mazar:push-received', handlePush);
 
     return () => {
+      cancelled = true;
+      if (syncTimerId) clearTimeout(syncTimerId);
+      if (broadcastChannel) {
+        try { broadcastChannel.close(); } catch (_) {}
+      }
       document.removeEventListener('visibilitychange', handleResumeOrPush);
       window.removeEventListener('focus', handleResumeOrPush);
-      window.removeEventListener('mazar:push-received', syncActiveOrderAndDriver);
+      window.removeEventListener('mazar:push-received', handlePush);
     };
   }, [currentOrderId, syncActiveOrderAndDriver]);
 
@@ -853,14 +890,29 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
           }).catch(console.error);
         });
       } else {
-        sendPushNotification({
-          title: '🚗 طلب توصيل جديد متاح!',
-          message: `المعتمر ${userName || 'معتمر'} يطلب مشواراً: من ${finalPickup} إلى ${finalDropoff}`,
-          targetRole: 'driver',
-          targetUrl: '/',
-          data: { orderId: newOrderId, type: 'new_order' }
-        }).catch(err => console.error('Failed to trigger OneSignal push:', err));
+        supabase
+          .from('drivers')
+          .select('user_id')
+          .eq('is_online', true)
+          .eq('status', 'approved')
+          .then(({ data: onlineDrivers }) => {
+            const driverUserIds = (onlineDrivers || [])
+              .map(d => d.user_id)
+              .filter(Boolean);
+            return sendPushNotification({
+              title: '🚗 طلب توصيل جديد متاح!',
+              message: `المعتمر ${userName || 'معتمر'} يطلب مشواراً: من ${finalPickup} إلى ${finalDropoff}`,
+              userIds: driverUserIds.length > 0 ? driverUserIds : null,
+              targetRole: 'driver',
+              allowRoleFallback: true,
+              targetUrl: '/',
+              data: { orderId: newOrderId, type: 'new_order' }
+            });
+          })
+          .catch(err => console.error('Failed to trigger OneSignal push:', err));
       }
+
+      notifyLocalTabs('order-updated', { orderId: newOrderId });
 
       sendPushNotification({
         title: '📋 طلب رحلة جديد في المنصة',
@@ -892,7 +944,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
           amount: offeredRide.total_amount,
           successUrl: successRedirectUrl,
           failureUrl: failureRedirectUrl,
-          webhookEndpoint: `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/chargily-webhook`,
+          webhookEndpoint: `${SUPABASE_URL}/functions/v1/chargily-webhook`,
           customerName: userName,
           customerEmail: userEmail,
           customerPhone: userPhone
@@ -964,6 +1016,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
         }
       }
       toast.success('تم تأكيد المشوار بنجاح! سيتم الدفع نقداً عند السائق.', { id: 'cash-payment' });
+      notifyLocalTabs('order-updated', { orderId: currentOrderId });
     } catch (err) {
       toast.error('حدث خطأ: ' + err.message, { id: 'cash-payment' });
     }
@@ -992,6 +1045,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     lastOrderStatusRef.current = 'pending';
     setRideStatus('requesting');
     setOfferedRide(null);
+    notifyLocalTabs('order-updated', { orderId: currentOrderId });
     toast.error('تم رفض العرض، ننتظر عرضاً من سائق آخر...');
   };
 
@@ -1036,6 +1090,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     localStorage.removeItem('mazar_pending_chargily_order_id');
     localStorage.removeItem('mazar_chargily_checkout_id');
     localStorage.removeItem('mazar_chargily_checkout_url');
+    notifyLocalTabs('order-updated', { orderId: currentOrderId });
     toast.success('تم إلغاء الطلب بنجاح.');
   };
 
