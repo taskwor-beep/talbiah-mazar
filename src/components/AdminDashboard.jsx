@@ -270,9 +270,7 @@ export default function AdminDashboard({ userName, userEmail, onOpenDiagnostics,
       {/* Sidebar */}
       <aside className="w-64 bg-slate-900 text-white p-6 flex flex-col hidden md:flex shadow-xl z-20 h-screen sticky top-0">
         <div className="flex items-center gap-3 mb-10 cursor-pointer hover:opacity-80 transition" onClick={onGoHome}>
-          <div className="bg-gradient-to-br from-red-600 to-orange-500 p-2 rounded-xl text-white shadow-md">
-            <Shield size={24} />
-          </div>
+          <img src="/logo-app.png" alt="إدارة مزار" className="w-10 h-10 rounded-xl shadow-md object-cover" />
           <span className="text-2xl font-black">الإدارة المركزية</span>
         </div>
 
@@ -357,7 +355,10 @@ export default function AdminDashboard({ userName, userEmail, onOpenDiagnostics,
       <main className="flex-1 p-4 md:p-10 h-screen overflow-y-auto bg-slate-50">
         {/* Mobile Header */}
         <div className="flex justify-between items-center mb-8 bg-white p-4 rounded-3xl shadow-sm border border-gray-100 md:hidden">
-           <span className="text-xl font-black text-slate-800 flex items-center gap-2"><Shield size={20} className="text-orange-500"/> الإدارة</span>
+           <span className="text-xl font-black text-slate-800 flex items-center gap-2">
+             <img src="/logo-circle.png" alt="مزار" className="w-8 h-8 rounded-full shadow-sm object-cover" />
+             الإدارة
+           </span>
            <button onClick={onLogout} className="text-slate-500"><X size={24} /></button>
         </div>
 

@@ -2,7 +2,8 @@ import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { X, Send, RefreshCw, MessageCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
-import { sendPushNotification } from '../lib/onesignal';
+import { sendPushNotification, notifyLocalTabs } from '../lib/onesignal';
+import { playChatBell } from '../lib/sound';
 
 export default function RideChatModal({
   isOpen,
@@ -13,6 +14,8 @@ export default function RideChatModal({
   currentUserRole,
   otherUserId,
   otherUserName,
+  tripSummary = '',
+  onMessagesRead = null,
 }) {
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState('');
@@ -20,10 +23,21 @@ export default function RideChatModal({
   const [isLoading, setIsLoading] = useState(false);
   const [tableMissing, setTableMissing] = useState(false);
   const endRef = useRef(null);
+  const seenIdsRef = useRef(new Set());
 
-  const fetchMessages = useCallback(async () => {
+  const markAsRead = useCallback((oid) => {
+    if (!oid) return;
+    try {
+      localStorage.setItem(`mazar_chat_last_read_${oid}`, new Date().toISOString());
+    } catch (_) {}
+    if (onMessagesRead) {
+      onMessagesRead(oid);
+    }
+  }, [onMessagesRead]);
+
+  const fetchMessages = useCallback(async ({ silent = false } = {}) => {
     if (!orderId) return;
-    setIsLoading(true);
+    if (!silent) setIsLoading(true);
     try {
       const { data, error } = await supabase
         .from('ride_messages')
@@ -39,12 +53,31 @@ export default function RideChatModal({
       }
       setTableMissing(false);
       if (data) {
+        const hadBaseline = seenIdsRef.current.size > 0;
+        let incomingFromOther = false;
+        data.forEach((m) => {
+          if (!seenIdsRef.current.has(m.id)) {
+            if (hadBaseline && m.sender_role !== currentUserRole) {
+              incomingFromOther = true;
+            }
+            seenIdsRef.current.add(m.id);
+          }
+        });
+        if (incomingFromOther) {
+          playChatBell();
+        }
         setMessages(data);
+        markAsRead(orderId);
         setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
       }
     } finally {
-      setIsLoading(false);
+      if (!silent) setIsLoading(false);
     }
+  }, [orderId, currentUserRole, markAsRead]);
+
+  useEffect(() => {
+    seenIdsRef.current = new Set();
+    setMessages([]);
   }, [orderId]);
 
   useEffect(() => {
@@ -53,17 +86,59 @@ export default function RideChatModal({
 
     const handlePushOrFocus = () => {
       if (document.visibilityState === 'visible') {
-        fetchMessages();
+        fetchMessages({ silent: true });
       }
     };
-    window.addEventListener('mazar:push-received', fetchMessages);
+    const handlePush = () => fetchMessages({ silent: true });
+
+    window.addEventListener('mazar:push-received', handlePush);
     window.addEventListener('focus', handlePushOrFocus);
 
+    let channel = null;
+    try {
+      channel = supabase
+        .channel(`ride-chat-${orderId}`)
+        .on(
+          'postgres_changes',
+          {
+            event: 'INSERT',
+            schema: 'public',
+            table: 'ride_messages',
+            filter: `order_id=eq.${orderId}`,
+          },
+          (payload) => {
+            const incoming = payload?.new;
+            if (!incoming || !incoming.id) return;
+            setMessages((prev) => {
+              if (prev.some((m) => m.id === incoming.id)) return prev;
+              if (incoming.sender_role !== currentUserRole) {
+                playChatBell();
+              }
+              seenIdsRef.current.add(incoming.id);
+              return [...prev, incoming];
+            });
+            markAsRead(orderId);
+            setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+          }
+        )
+        .subscribe();
+    } catch (_) {}
+
+    const pollId = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchMessages({ silent: true });
+      }
+    }, 4000);
+
     return () => {
-      window.removeEventListener('mazar:push-received', fetchMessages);
+      clearInterval(pollId);
+      window.removeEventListener('mazar:push-received', handlePush);
       window.removeEventListener('focus', handlePushOrFocus);
+      if (channel) {
+        try { supabase.removeChannel(channel); } catch (_) {}
+      }
     };
-  }, [isOpen, orderId, fetchMessages]);
+  }, [isOpen, orderId, currentUserRole, fetchMessages, markAsRead]);
 
   if (!isOpen) return null;
 
@@ -100,9 +175,13 @@ export default function RideChatModal({
 
       setText('');
       if (data) {
-        setMessages((prev) => [...prev, data]);
+        seenIdsRef.current.add(data.id);
+        setMessages((prev) => (prev.some((m) => m.id === data.id) ? prev : [...prev, data]));
+        markAsRead(orderId);
         setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
       }
+
+      notifyLocalTabs('chat-message', { orderId });
 
       if (otherUserId) {
         sendPushNotification({
@@ -122,20 +201,25 @@ export default function RideChatModal({
     <div className="fixed inset-0 z-[180] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4" dir="rtl">
       <div className="bg-white rounded-3xl w-full max-w-md shadow-2xl overflow-hidden flex flex-col max-h-[85vh] border border-orange-100">
         {/* Header */}
-        <div className="bg-gradient-to-r from-orange-500 to-red-500 text-white p-4 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <MessageCircle size={20} />
-            <div>
+        <div className="bg-gradient-to-r from-orange-500 to-red-500 text-white p-4 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <MessageCircle size={20} className="shrink-0" />
+            <div className="min-w-0">
               <h3 className="font-black text-base">محادثة الرحلة</h3>
-              <p className="text-[11px] text-orange-100 font-bold">
+              <p className="text-[11px] text-orange-100 font-bold truncate">
                 مع {otherUserName || (currentUserRole === 'driver' ? 'المعتمر' : 'السائق')}
               </p>
+              {tripSummary && (
+                <p className="text-[10px] text-white/85 font-bold truncate mt-0.5">
+                  {tripSummary}
+                </p>
+              )}
             </div>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={fetchMessages}
+              onClick={() => fetchMessages()}
               className="p-2 rounded-full bg-white/15 hover:bg-white/25 transition"
               title="تحديث الرسائل"
             >

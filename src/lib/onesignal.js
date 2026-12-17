@@ -3,13 +3,33 @@
 import { supabase } from './supabase';
 
 export const ONESIGNAL_APP_ID = import.meta.env.VITE_ONESIGNAL_APP_ID || 'e1721f62-d261-4659-b205-28ca8e91c14c';
+const DEFAULT_WEB_BASE_URL = (import.meta.env.VITE_FRONTEND_BASE_URL || 'https://taskiin.vercel.app').replace(/\/+$/, '');
 
 let webInitRequested = false;
 let foregroundListenerBound = false;
+let swMessageListenerBound = false;
+let lastIdentity = { userId: null, role: null, userName: null, driverId: null };
 
 export function isNativePlatform() {
   if (typeof window === 'undefined') return false;
   return !!(window.Capacitor?.isNativePlatform?.() || window.NativeBridge);
+}
+
+export function getWebPushStatus() {
+  const isNative = isNativePlatform();
+  const supported = typeof window !== 'undefined' && 'Notification' in window;
+  const permission = supported ? Notification.permission : (isNative ? 'granted' : 'unsupported');
+  return { isNative, supported, permission };
+}
+
+function normalizeTargetUrl(targetUrl = '/') {
+  const raw = String(targetUrl || '/').trim();
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const cleanPath = raw.startsWith('/') ? raw : `/${raw}`;
+  if (typeof window !== 'undefined' && window.location?.protocol === 'https:') {
+    return `${window.location.origin}${cleanPath}`;
+  }
+  return `${DEFAULT_WEB_BASE_URL}${cleanPath}`;
 }
 
 /**
@@ -19,6 +39,18 @@ export function isNativePlatform() {
 export async function initOneSignal() {
   if (typeof window === 'undefined') return;
   if (isNativePlatform()) return;
+
+  if (!swMessageListenerBound && 'serviceWorker' in navigator) {
+    swMessageListenerBound = true;
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      if (event?.data?.type === 'mazar:push-received') {
+        try {
+          window.dispatchEvent(new CustomEvent('mazar:push-received', { detail: event.data?.payload || {} }));
+        } catch (_) {}
+      }
+    });
+  }
+
   if (webInitRequested) return;
   webInitRequested = true;
 
@@ -57,6 +89,35 @@ export async function initOneSignal() {
           } catch (_) {}
         });
       }
+
+      if (OneSignal?.User?.PushSubscription?.addEventListener) {
+        const syncSub = async (subId) => {
+          if (subId) {
+            try { localStorage.setItem('onesignal_subscription_id', String(subId)); } catch (_) {}
+          }
+          if (lastIdentity.userId || lastIdentity.role) {
+            await loginOneSignalUser(
+              lastIdentity.userId,
+              lastIdentity.role,
+              lastIdentity.userName,
+              lastIdentity.driverId,
+              { force: true }
+            );
+          }
+        };
+
+        const existingId = OneSignal.User.PushSubscription.id;
+        if (existingId) {
+          try { localStorage.setItem('onesignal_subscription_id', String(existingId)); } catch (_) {}
+        }
+
+        OneSignal.User.PushSubscription.addEventListener('change', (ev) => {
+          const newId = ev?.current?.id || OneSignal?.User?.PushSubscription?.id;
+          if (ev?.current?.optedIn || newId) {
+            syncSub(newId);
+          }
+        });
+      }
     } catch (err) {
       console.warn('OneSignal web init warning:', err);
     }
@@ -91,16 +152,24 @@ async function waitForFcmToken(maxAttempts = 8, delayMs = 1000) {
 /**
  * 2. Zero-Click Silent Device & Identity Registration
  */
-export async function loginOneSignalUser(userId, role = null, userName = null, driverId = null) {
+export async function loginOneSignalUser(userId, role = null, userName = null, driverId = null, options = {}) {
   if (typeof window === 'undefined') return;
   const cleanId = String(userId || '').trim();
   const cleanRole = String(role || 'pilgrim').trim();
   const cleanDriverId = driverId ? String(driverId).trim() : '';
+  const permState = typeof Notification !== 'undefined' ? Notification.permission : 'unknown';
 
   if (!cleanId && !cleanRole) return;
 
-  const sessionKey = `os_login_${cleanId}_${cleanRole}_${cleanDriverId}`;
-  if (sessionStorage.getItem(sessionKey) === 'done') {
+  lastIdentity = {
+    userId: cleanId || lastIdentity.userId,
+    role: cleanRole || lastIdentity.role,
+    userName: userName || lastIdentity.userName,
+    driverId: cleanDriverId || lastIdentity.driverId,
+  };
+
+  const sessionKey = `os_login_${cleanId}_${cleanRole}_${cleanDriverId}_${permState}`;
+  if (!options?.force && sessionStorage.getItem(sessionKey) === 'done') {
     return;
   }
 
@@ -149,6 +218,11 @@ export async function loginOneSignalUser(userId, role = null, userName = null, d
     window.OneSignalDeferred = window.OneSignalDeferred || [];
     window.OneSignalDeferred.push(async function (OneSignal) {
       try {
+        if ('Notification' in window && Notification.permission === 'granted') {
+          try {
+            await OneSignal?.User?.PushSubscription?.optIn?.();
+          } catch (_) {}
+        }
         if (cleanId && typeof OneSignal?.login === 'function') {
           await OneSignal.login(cleanId);
           localStorage.setItem('onesignal_external_id', cleanId);
@@ -158,6 +232,13 @@ export async function loginOneSignalUser(userId, role = null, userName = null, d
           if (userName) await OneSignal.User.addTag('name', String(userName));
           if (cleanId) await OneSignal.User.addTag('user_id', cleanId);
           if (cleanDriverId) await OneSignal.User.addTag('driver_id', cleanDriverId);
+          if (cleanRole === 'driver') {
+            const isOffline = localStorage.getItem('mazar_driver_offline') === 'true';
+            await OneSignal.User.addTag('is_online', isOffline ? 'false' : 'true');
+          }
+        }
+        if (OneSignal?.User?.PushSubscription?.id) {
+          localStorage.setItem('onesignal_subscription_id', String(OneSignal.User.PushSubscription.id));
         }
         sessionStorage.setItem(sessionKey, 'done');
       } catch (e) {
@@ -180,6 +261,8 @@ export function setOneSignalRole(role, userName, userId = null, driverId = null)
  */
 export async function logoutOneSignal() {
   if (typeof window === 'undefined') return;
+
+  lastIdentity = { userId: null, role: null, userName: null, driverId: null };
 
   try {
     localStorage.removeItem('onesignal_external_id');
@@ -213,7 +296,7 @@ export async function logoutOneSignal() {
 /**
  * 4. Request Notification Permission (Android 13+ / Browser)
  */
-export async function requestNotificationPermission() {
+export async function requestNotificationPermission(identityOverride = null) {
   if (typeof window === 'undefined') return false;
 
   if (isNativePlatform()) {
@@ -225,37 +308,58 @@ export async function requestNotificationPermission() {
     }
   }
 
-  if ('Notification' in window && Notification.permission !== 'granted') {
+  if ('Notification' in window && Notification.permission === 'default') {
     try {
       await Notification.requestPermission();
     } catch (_) {}
   }
 
-  return new Promise((resolve) => {
+  await initOneSignal();
+
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    const fallbackTimer = setTimeout(finish, 4000);
+
     window.OneSignalDeferred = window.OneSignalDeferred || [];
     window.OneSignalDeferred.push(async function (OneSignal) {
       try {
         if (OneSignal?.Notifications?.requestPermission) {
-          const permission = await OneSignal.Notifications.requestPermission();
-          resolve(!!permission);
-        } else {
-          resolve(true);
+          await OneSignal.Notifications.requestPermission();
+        }
+        if ('Notification' in window && Notification.permission === 'granted') {
+          await OneSignal?.User?.PushSubscription?.optIn?.();
         }
       } catch (_) {
-        resolve(false);
+      } finally {
+        clearTimeout(fallbackTimer);
+        finish();
       }
     });
   });
+
+  const granted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
+  const idToSync = identityOverride || lastIdentity;
+  if (granted && (idToSync?.userId || idToSync?.role)) {
+    await loginOneSignalUser(idToSync.userId, idToSync.role, idToSync.userName, idToSync.driverId, { force: true });
+  }
+
+  return granted;
 }
 
 /**
- * 5. Local System Notification Display (when app is open/foregrounded)
+ * 5. Local System Notification Display (when app is open/foregrounded or tab in background)
  */
 export async function showExternalNotification({
   title = 'مزار - إشعار جديد 🚗',
   message = 'لديك تحديث جديد في التطبيق',
   url = '/',
-  icon = '/icon.svg',
+  icon = '/logo-circle.png',
 }) {
   if (typeof window === 'undefined') return false;
 
@@ -274,22 +378,25 @@ export async function showExternalNotification({
     } catch (_) {}
   }
 
-  if ('serviceWorker' in navigator && 'Notification' in window && Notification.permission === 'granted') {
-    try {
-      const reg = await navigator.serviceWorker.getRegistration();
-      if (reg && reg.showNotification) {
-        await reg.showNotification(title, {
-          body: message,
-          icon,
-          badge: icon,
-          tag: 'mazar-alert-' + Date.now(),
-          renotify: true,
-          vibrate: [200, 100, 200, 100, 200],
-          data: { url },
-        });
-        return true;
-      }
-    } catch (_) {}
+  if ('Notification' in window && Notification.permission === 'granted') {
+    if ('serviceWorker' in navigator) {
+      try {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg && reg.showNotification) {
+          await reg.showNotification(title, {
+            body: message,
+            icon,
+            badge: icon,
+            tag: 'mazar-alert-' + Date.now(),
+            renotify: true,
+            requireInteraction: true,
+            vibrate: [200, 100, 200, 100, 200],
+            data: { url },
+          });
+          return true;
+        }
+      } catch (_) {}
+    }
 
     try {
       new Notification(title, { body: message, icon });
@@ -344,7 +451,7 @@ export async function sendPushNotification({
         targetRole: (hasSpecificTarget && !allowRoleFallback) ? null : targetRole,
         broadcastAll: !!broadcastAll,
         allowRoleFallback: !!allowRoleFallback,
-        targetUrl: targetUrl || '/',
+        targetUrl: normalizeTargetUrl(targetUrl),
         data: data || {},
       },
     });

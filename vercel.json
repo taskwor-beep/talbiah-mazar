@@ -1,7 +1,7 @@
 {
   "rewrites": [
     {
-      "source": "/((?!assets/|downloads/|sw.js|manifest.json|icon.svg|OneSignalSDKWorker.js).*)",
+      "source": "/((?!assets/|downloads/|icons/|sw.js|manifest.json|icon.svg|OneSignalSDKWorker.js|logo-app.png|logo-circle.png|logo-square.jpg).*)",
       "destination": "/index.html"
     }
   ],

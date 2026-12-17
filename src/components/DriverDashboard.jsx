@@ -5,14 +5,22 @@ import { supabase } from '../lib/supabase';
 import Footer from './Footer';
 import RideMap from './RideMap';
 import RideChatModal from './RideChatModal';
-import { playNewOrderAlert, playSuccessChime, playUrgentAlert, playCancelChime } from '../lib/sound';
-import { loginOneSignalUser, requestNotificationPermission, showExternalNotification, sendPushNotification, notifyLocalTabs } from '../lib/onesignal';
+import WebNotificationBell from './WebNotificationBell';
+import ConversationsPanel from './ConversationsPanel';
+import { playNewOrderAlert, playSuccessChime, playUrgentAlert, playCancelChime, playBellAlert, playChatBell, unlockAudio } from '../lib/sound';
+import { loginOneSignalUser, isNativePlatform, getWebPushStatus, requestNotificationPermission, showExternalNotification, sendPushNotification, notifyLocalTabs } from '../lib/onesignal';
 import { getReliablePosition } from '../lib/geo';
 import { hashPassword } from '../lib/auth';
 import { parseSarToDzd, dzdToSar } from '../lib/currency';
 
 export default function DriverDashboard({ userName, userId: propUserId, onLogout, onGoHome }) {
-  const [isOnline, setIsOnline] = useState(true);
+  const [isOnline, setIsOnline] = useState(() => {
+    try {
+      return localStorage.getItem('mazar_driver_offline') !== 'true';
+    } catch {
+      return true;
+    }
+  });
   
   const [requests, setRequests] = useState([]);
   const [stats, setStats] = useState({ earnings: 0, completedRides: 0, rating: 5.0 });
@@ -56,7 +64,19 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
   const [isSettlementModalOpen, setIsSettlementModalOpen] = useState(false);
   const [settlementForm, setSettlementForm] = useState({ ccp_number: '', notes: '' });
   const [isSubmittingSettlement, setIsSubmittingSettlement] = useState(false);
-  const [isChatOpen, setIsChatOpen] = useState(false);
+  const [chatTarget, setChatTarget] = useState(null);
+  const [unreadChatsCount, setUnreadChatsCount] = useState(0);
+  const [chatRefreshKey, setChatRefreshKey] = useState(0);
+  const [webPushPerm, setWebPushPerm] = useState(() => getWebPushStatus().permission);
+  const [webNotifications, setWebNotifications] = useState(() => {
+    try {
+      const uid = propUserId || localStorage.getItem('userId') || 'guest';
+      const raw = localStorage.getItem(`mazar_notifs_driver_${uid}`);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
   
   // New Offer State
   const [newOffer, setNewOffer] = useState({ title: '', priceDZD: '', details: '' });
@@ -75,6 +95,61 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
   const knownOrderIdsRef = React.useRef(new Set());
   const hasInitializedOrdersRef = React.useRef(false);
   const dismissedOrderIdsRef = React.useRef([]);
+  const knownChatMsgIdsRef = React.useRef(new Set());
+  const hasInitChatPollRef = React.useRef(false);
+  const driverOrderIdsRef = React.useRef([]);
+  const lastBellRingRef = React.useRef(0);
+  const chatTargetRef = React.useRef(null);
+
+  useEffect(() => {
+    chatTargetRef.current = chatTarget;
+  }, [chatTarget]);
+
+  const ringBellSafe = React.useCallback((kind = 'bell') => {
+    const now = Date.now();
+    if (now - lastBellRingRef.current < 1800) return;
+    lastBellRingRef.current = now;
+    if (kind === 'urgent') {
+      playUrgentAlert();
+    } else if (kind === 'chat') {
+      playChatBell();
+    } else if (kind === 'cancel') {
+      playCancelChime();
+    } else {
+      playBellAlert();
+    }
+  }, []);
+
+  const pushWebNotification = React.useCallback(({ title, message, type = 'order', orderId = null }) => {
+    const entry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      title,
+      message,
+      type,
+      orderId,
+      read: false,
+      createdAt: new Date().toISOString(),
+    };
+    setWebNotifications((prev) => {
+      const next = [entry, ...prev].slice(0, 25);
+      try {
+        const uid = propUserId || localStorage.getItem('userId') || 'guest';
+        localStorage.setItem(`mazar_notifs_driver_${uid}`, JSON.stringify(next));
+      } catch (_) {}
+      return next;
+    });
+  }, [propUserId]);
+
+  const markAllWebNotificationsRead = React.useCallback(() => {
+    setWebNotifications((prev) => {
+      const next = prev.map((n) => ({ ...n, read: true }));
+      try {
+        const uid = propUserId || localStorage.getItem('userId') || 'guest';
+        localStorage.setItem(`mazar_notifs_driver_${uid}`, JSON.stringify(next));
+      } catch (_) {}
+      return next;
+    });
+  }, [propUserId]);
 
   useEffect(() => {
     dismissedOrderIdsRef.current = dismissedOrderIds;
@@ -108,8 +183,13 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
 
   const handleToggleOnline = async (nextOnline) => {
     setIsOnline(nextOnline);
+    try {
+      localStorage.setItem('mazar_driver_offline', nextOnline ? 'false' : 'true');
+    } catch (_) {}
     if (driverId) {
       await supabase.from('drivers').update({ is_online: nextOnline }).eq('id', driverId);
+      const currentUserId = driverProfile.userId || propUserId || localStorage.getItem('userId');
+      loginOneSignalUser(currentUserId, 'driver', userName, driverId, { force: true });
     }
     if (nextOnline) {
       fetchDriverData();
@@ -131,13 +211,22 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
 
     if (activeOrder) {
       const prevActive = activeRideRef.current;
-      if (prevActive && prevActive.id === activeOrder.id && prevActive.status === 'driver_offered' && activeOrder.status === 'accepted') {
-        playSuccessChime();
+      const justAccepted = prevActive && prevActive.id === activeOrder.id && prevActive.status === 'driver_offered' && activeOrder.status === 'accepted';
+      const justPaidOnline = prevActive && prevActive.id === activeOrder.id && prevActive.paymentStatus !== 'paid' && activeOrder.payment_status === 'paid';
+      if (justAccepted || justPaidOnline) {
+        ringBellSafe('bell');
         const payText = activeOrder.payment_status === 'paid' ? 'مدفوع إلكترونياً عبر بطاقة' : 'نقداً عند السائق';
+        const msg = `وافق المعتمر على عرضك (${payText})، توجه الآن لنقطة الانطلاق!`;
         toast.success(`🎉 تم قبول عرضك من المعتمر! (${payText})`, { duration: 7000 });
+        pushWebNotification({
+          title: '🎉 تم قبول عرضك من المعتمر!',
+          message: msg,
+          type: 'order',
+          orderId: activeOrder.id,
+        });
         showExternalNotification({
           title: '🎉 تم قبول عرضك من المعتمر!',
-          message: `وافق المعتمر على عرضك (${payText})، توجه الآن لنقطة الانطلاق!`,
+          message: msg,
           url: '/'
         });
       }
@@ -170,8 +259,19 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       const previousActiveId = activeRideRef.current.id;
       supabase.from('orders').select('status').eq('id', previousActiveId).maybeSingle().then(({ data: oCheck }) => {
         if (oCheck?.status === 'cancelled') {
-          playCancelChime();
+          ringBellSafe('cancel');
           toast.error('⚠️ قام المعتمر بإلغاء المشوار.');
+          pushWebNotification({
+            title: '⚠️ إلغاء المشوار من المعتمر',
+            message: 'قام المعتمر بإلغاء المشوار الحالي. يمكنك استقبال طلبات جديدة.',
+            type: 'order',
+            orderId: previousActiveId,
+          });
+          showExternalNotification({
+            title: '⚠️ قام المعتمر بإلغاء المشوار',
+            message: 'يمكنك استقبال طلبات جديدة الآن.',
+            url: '/'
+          });
         }
       });
     }
@@ -193,17 +293,24 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
         )
       );
 
-      // Alert driver cleanly on newly arrived foreground requests
+      // Alert driver cleanly on newly arrived requests (sound + Bell center + Browser System Notification)
       if (hasInitializedOrdersRef.current) {
         const newlyArrived = validOrders.filter(o => !knownOrderIdsRef.current.has(o.id));
         if (newlyArrived.length > 0) {
           const firstNew = newlyArrived[0];
+          const routeSummary = `من ${firstNew.pickup_address || 'موقع العميل'} إلى ${firstNew.dropoff_address || 'الوجهة'}`;
           if (firstNew.status === 'pending_driver_approval') {
-            playUrgentAlert();
-            toast('⭐ طلب مشوار مخصص موجه إليك مباشرة من المعتمر!', { icon: '⭐', duration: 7000 });
+            const title = '⭐ طلب مشوار مخصص موجه إليك!';
+            ringBellSafe('urgent');
+            toast(`${title} (${routeSummary})`, { icon: '⭐', duration: 7000 });
+            pushWebNotification({ title, message: routeSummary, type: 'order', orderId: firstNew.id });
+            showExternalNotification({ title, message: routeSummary, url: '/' });
           } else {
-            playNewOrderAlert();
-            toast('🔔 طلب توصيل جديد متاح بالقرب منك!', { icon: '🚗', duration: 6000 });
+            const title = '🔔 طلب توصيل جديد متاح بالقرب منك!';
+            ringBellSafe('bell');
+            toast(`${title} (${routeSummary})`, { icon: '🚗', duration: 6000 });
+            pushWebNotification({ title, message: routeSummary, type: 'order', orderId: firstNew.id });
+            showExternalNotification({ title, message: routeSummary, url: '/' });
           }
         }
       }
@@ -242,13 +349,17 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
 
     let currentDriverId = null;
     let currentDriverRating = 5.0;
+    let currentDriverStatus = 'approved';
+    let currentDriverOnlineInDb = false;
     const currentUserId = userData?.id || targetUserId;
 
     if (userData) {
       const { data: driverInfo } = await supabase.from('drivers').select('*').eq('user_id', userData.id).limit(1).maybeSingle();
       if (driverInfo) {
         currentDriverId = driverInfo.id;
-        setDriverStatus(driverInfo.status || 'approved');
+        currentDriverStatus = driverInfo.status || 'approved';
+        currentDriverOnlineInDb = !!driverInfo.is_online;
+        setDriverStatus(currentDriverStatus);
         if (driverInfo.rating) currentDriverRating = driverInfo.rating;
 
         const profileData = {
@@ -299,7 +410,10 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
 
     if (currentDriverId) {
       setDriverId(currentDriverId);
-      loginOneSignalUser(currentUserId, 'driver', userName, currentDriverId);
+      if (currentDriverStatus === 'approved' && isOnline && !currentDriverOnlineInDb) {
+        supabase.from('drivers').update({ is_online: true }).eq('id', currentDriverId).then(() => {});
+      }
+      loginOneSignalUser(currentUserId, 'driver', userName, currentDriverId, { force: true });
 
       // Fetch offers
       const { data: offersData } = await supabase.from('driver_offers').select('*').eq('driver_id', currentDriverId);
@@ -343,46 +457,191 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     }
   };
 
-  // Event-Driven, Cross-Tab Broadcast & Foreground-Only Orders Sync (ZERO Realtime, ZERO GPS uploads!)
+  // Event-Driven, Web Realtime & Cross-Tab Orders + Chat Sync (works across all tabs on Web!)
   useEffect(() => {
-    if (!driverId || !isOnline) return;
+    if (!driverId) return;
 
     let cancelled = false;
     let syncTimerId = null;
     let broadcastChannel = null;
+    let realtimeChannel = null;
+    const isWeb = !isNativePlatform();
+
+    const syncDriverChats = async () => {
+      try {
+        let orderIds = driverOrderIdsRef.current;
+        if (!orderIds || orderIds.length === 0) {
+          const { data: ordRows } = await supabase
+            .from('orders')
+            .select('id')
+            .eq('driver_id', driverId)
+            .order('created_at', { ascending: false })
+            .limit(40);
+          if (ordRows) {
+            orderIds = ordRows.map((r) => r.id);
+            driverOrderIdsRef.current = orderIds;
+          }
+        }
+        if (!orderIds || orderIds.length === 0) return;
+
+        const { data: msgRows, error: msgErr } = await supabase
+          .from('ride_messages')
+          .select('id, order_id, sender_role, sender_name, message, created_at')
+          .in('order_id', orderIds)
+          .order('created_at', { ascending: false })
+          .limit(60);
+
+        if (msgErr || !msgRows) return;
+
+        let unread = 0;
+        const newlyReceived = [];
+        msgRows.forEach((m) => {
+          const isFromPilgrim = m.sender_role !== 'driver';
+          if (isFromPilgrim) {
+            let lastReadAt = 0;
+            try {
+              const saved = localStorage.getItem(`mazar_chat_last_read_${m.order_id}`);
+              if (saved) lastReadAt = new Date(saved).getTime();
+            } catch (_) {}
+            const msgTime = m.created_at ? new Date(m.created_at).getTime() : 0;
+            if (msgTime > lastReadAt) unread += 1;
+          }
+
+          if (!knownChatMsgIdsRef.current.has(m.id)) {
+            knownChatMsgIdsRef.current.add(m.id);
+            if (hasInitChatPollRef.current && isFromPilgrim) {
+              newlyReceived.push(m);
+            }
+          }
+        });
+        hasInitChatPollRef.current = true;
+        setUnreadChatsCount(unread);
+
+        if (newlyReceived.length > 0) {
+          const latest = newlyReceived[0];
+          const isOpenForThisOrder = chatTargetRef.current?.orderId === latest.order_id;
+          setChatRefreshKey((k) => k + 1);
+          if (!isOpenForThisOrder) {
+            const title = `💬 رسالة جديدة من ${latest.sender_name || 'المعتمر'}`;
+            ringBellSafe('chat');
+            toast(title + ': ' + latest.message, { icon: '💬', duration: 6000 });
+            pushWebNotification({
+              title,
+              message: latest.message,
+              type: 'chat',
+              orderId: latest.order_id,
+            });
+            showExternalNotification({
+              title,
+              message: latest.message,
+              url: '/',
+            });
+          }
+        }
+      } catch (_) {}
+    };
 
     const scheduleNextSync = () => {
       if (syncTimerId) clearTimeout(syncTimerId);
-      if (cancelled || activeTab !== 'home' || document.visibilityState !== 'visible') return;
+      if (cancelled) return;
+      if (!isWeb && document.visibilityState !== 'visible') return;
+      const delay = isWeb
+        ? (document.visibilityState === 'visible' ? 5000 : 12000)
+        : 10000;
       syncTimerId = setTimeout(async () => {
-        if (cancelled || activeTab !== 'home' || document.visibilityState !== 'visible') return;
-        await fetchLiveOrdersOnly(driverId);
+        if (cancelled) return;
+        if (isOnline) {
+          await fetchLiveOrdersOnly(driverId);
+        }
+        await syncDriverChats();
         scheduleNextSync();
-      }, 10000);
+      }, delay);
     };
 
     const handleResumeOrPush = () => {
+      setWebPushPerm(getWebPushStatus().permission);
       if (document.visibilityState === 'visible') {
-        fetchLiveOrdersOnly(driverId);
+        if (isOnline) fetchLiveOrdersOnly(driverId);
+        syncDriverChats();
         scheduleNextSync();
-      } else if (syncTimerId) {
+      } else if (!isWeb && syncTimerId) {
         clearTimeout(syncTimerId);
         syncTimerId = null;
       }
     };
 
-    const handlePush = () => {
-      fetchLiveOrdersOnly(driverId);
+    const handlePush = (ev) => {
+      setWebPushPerm(getWebPushStatus().permission);
+      if (isWeb) {
+        ringBellSafe('bell');
+        const detail = ev?.detail || {};
+        if (detail?.title || detail?.body) {
+          pushWebNotification({
+            title: detail.title || '🔔 إشعار جديد للسائق',
+            message: detail.body || detail.message || 'لديك تحديث جديد في طلباتك',
+            type: detail?.data?.type === 'chat_message' ? 'chat' : 'order',
+            orderId: detail?.data?.orderId || null,
+          });
+        }
+      }
+      if (isOnline) fetchLiveOrdersOnly(driverId);
+      syncDriverChats();
+      setChatRefreshKey((k) => k + 1);
     };
 
-    fetchDriverData();
+    if (isOnline) {
+      fetchLiveOrdersOnly(driverId);
+    }
+    syncDriverChats();
     scheduleNextSync();
+
+    if (isWeb) {
+      try {
+        realtimeChannel = supabase
+          .channel(`driver-web-alerts-${driverId}`)
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'orders' },
+            (payload) => {
+              const row = payload?.new;
+              if (!row) return;
+              if (
+                row.driver_id === driverId ||
+                (!row.driver_id && row.status === 'pending') ||
+                (activeRideRef.current && row.id === activeRideRef.current.id)
+              ) {
+                if (row.driver_id === driverId && !driverOrderIdsRef.current.includes(row.id)) {
+                  driverOrderIdsRef.current = [row.id, ...driverOrderIdsRef.current];
+                }
+                if (isOnline) fetchLiveOrdersOnly(driverId);
+              }
+            }
+          )
+          .on(
+            'postgres_changes',
+            { event: 'INSERT', schema: 'public', table: 'ride_messages' },
+            (payload) => {
+              const m = payload?.new;
+              if (!m) return;
+              if (
+                driverOrderIdsRef.current.includes(m.order_id) ||
+                (activeRideRef.current && m.order_id === activeRideRef.current.id)
+              ) {
+                syncDriverChats();
+              }
+            }
+          )
+          .subscribe();
+      } catch (_) {}
+    }
 
     try {
       if (typeof BroadcastChannel !== 'undefined') {
         broadcastChannel = new BroadcastChannel('mazar-sync');
         broadcastChannel.onmessage = () => {
-          fetchLiveOrdersOnly(driverId);
+          if (isOnline) fetchLiveOrdersOnly(driverId);
+          syncDriverChats();
+          setChatRefreshKey((k) => k + 1);
         };
       }
     } catch (_) {}
@@ -394,6 +653,9 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     return () => {
       cancelled = true;
       if (syncTimerId) clearTimeout(syncTimerId);
+      if (realtimeChannel) {
+        try { supabase.removeChannel(realtimeChannel); } catch (_) {}
+      }
       if (broadcastChannel) {
         try { broadcastChannel.close(); } catch (_) {}
       }
@@ -401,7 +663,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       window.removeEventListener('focus', handleResumeOrPush);
       window.removeEventListener('mazar:push-received', handlePush);
     };
-  }, [driverId, isOnline, activeTab, fetchLiveOrdersOnly]);
+  }, [driverId, isOnline, fetchLiveOrdersOnly, ringBellSafe, pushWebNotification]);
 
   const addOffer = async (e) => {
     e.preventDefault();
@@ -932,9 +1194,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     return (
       <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4 font-sans" dir="rtl">
         <div className="bg-white max-w-md w-full rounded-3xl shadow-xl p-8 text-center">
-          <div className={`w-24 h-24 rounded-full flex items-center justify-center mx-auto mb-6 ${isRejected ? 'bg-red-100 text-red-500' : 'bg-orange-100 text-orange-500'}`}>
-            <Car size={48} />
-          </div>
+          <img src="/logo-circle.png" alt="مزار" className="w-20 h-20 rounded-full mx-auto mb-6 shadow-md object-cover" />
           <h2 className="text-2xl font-black text-gray-800 mb-4">
             {isRejected ? 'تم رفض طلب الانضمام' : 'حسابك قيد المراجعة'}
           </h2>
@@ -974,15 +1234,19 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       {/* Sidebar */}
       <aside className="w-64 bg-white border-l border-gray-100 p-6 flex flex-col fixed md:relative z-20 h-full hidden md:flex shadow-sm">
         <div className="flex items-center gap-3 mb-10 cursor-pointer hover:opacity-80 transition" onClick={onGoHome}>
-          <div className="bg-gradient-to-br from-gray-800 to-black p-2 rounded-xl text-white shadow-md">
-            <Car size={24} />
-          </div>
+          <img src="/logo-app.png" alt="مزار سائق" className="w-10 h-10 rounded-xl shadow-md object-cover" />
           <span className="text-2xl font-black text-gray-800">مزار سائق</span>
         </div>
 
         <nav className="flex-1 space-y-2">
           <button onClick={() => setActiveTab('home')} className={`w-full flex items-center gap-3 p-3 rounded-xl font-bold transition ${activeTab === 'home' ? 'bg-orange-50 text-orange-600' : 'text-gray-500 hover:bg-gray-50'}`}>
             <Home size={20} /> الرئيسية
+          </button>
+          <button onClick={() => { setActiveTab('chats'); setChatRefreshKey((k) => k + 1); }} className={`w-full flex items-center justify-between p-3 rounded-xl font-bold transition ${activeTab === 'chats' ? 'bg-orange-50 text-orange-600' : 'text-gray-500 hover:bg-gray-50'}`}>
+            <span className="flex items-center gap-3"><MessageCircle size={20} /> المحادثات</span>
+            {unreadChatsCount > 0 && (
+              <span className="bg-red-600 text-white text-xs px-2 py-0.5 rounded-full font-black animate-pulse">{unreadChatsCount}</span>
+            )}
           </button>
           <button onClick={() => setActiveTab('offers')} className={`w-full flex items-center gap-3 p-3 rounded-xl font-bold transition ${activeTab === 'offers' ? 'bg-orange-50 text-orange-600' : 'text-gray-500 hover:bg-gray-50'}`}>
             <ListIcon size={20} /> عروضي وباقاتي
@@ -1020,22 +1284,58 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       {/* Main Area */}
       <main className="flex-1 p-4 md:p-8 h-screen overflow-y-auto pb-24 md:pb-8">
         <div className="flex justify-between items-center mb-8 bg-white p-4 rounded-3xl shadow-sm border border-gray-100 md:hidden">
-           <span className="text-xl font-black text-gray-800 cursor-pointer" onClick={onGoHome}>مزار سائق</span>
-           <button onClick={onLogout} className="text-red-500"><LogOut size={20} /></button>
+           <div className="flex items-center gap-2 cursor-pointer" onClick={onGoHome}>
+             <img src="/logo-circle.png" alt="مزار سائق" className="w-8 h-8 rounded-full shadow-sm object-cover" />
+             <span className="text-xl font-black text-gray-800">مزار سائق</span>
+           </div>
+           <div className="flex items-center gap-2">
+             <WebNotificationBell
+               notifications={webNotifications}
+               onMarkAllRead={markAllWebNotificationsRead}
+               onNotificationClick={(item) => {
+                 if (item.type === 'chat') setActiveTab('chats');
+                 else setActiveTab('home');
+               }}
+               userRole="driver"
+               identity={{ userId: driverProfile.userId || propUserId, role: 'driver', userName, driverId }}
+             />
+             <button onClick={onLogout} className="text-red-500 p-1.5"><LogOut size={20} /></button>
+           </div>
         </div>
 
         <div className="flex justify-between items-center mb-8 gap-3 flex-wrap">
           <div>
             <h1 className="text-2xl font-black text-gray-800 hidden md:block">
-              {activeTab === 'home' ? 'لوحة التحكم والطلبات' : activeTab === 'offers' ? 'عروضي وباقاتي' : activeTab === 'wallet' ? 'محفظة السائق والأرباح' : 'الملف الشخصي للسائق'}
+              {activeTab === 'home' ? 'لوحة التحكم والطلبات' : activeTab === 'chats' ? 'محادثاتي مع المعتمرين' : activeTab === 'offers' ? 'عروضي وباقاتي' : activeTab === 'wallet' ? 'محفظة السائق والأرباح' : 'الملف الشخصي للسائق'}
             </h1>
             <p className="text-gray-400 text-xs font-bold hidden md:block mt-0.5">
               مرحباً بك {driverProfile.full_name || userName} | سائق مزار
             </p>
           </div>
           <div className="flex items-center gap-3 mr-auto flex-wrap">
+            <div className="hidden md:block">
+              <WebNotificationBell
+                notifications={webNotifications}
+                onMarkAllRead={markAllWebNotificationsRead}
+                onNotificationClick={(item) => {
+                  if (item.type === 'chat') setActiveTab('chats');
+                  else setActiveTab('home');
+                }}
+                userRole="driver"
+                identity={{ userId: driverProfile.userId || propUserId, role: 'driver', userName, driverId }}
+              />
+            </div>
             <button 
-              onClick={() => { playNewOrderAlert(); toast.success('صوت التنبيه يعمل بنجاح! 🔔'); }}
+              onClick={() => {
+                unlockAudio();
+                playBellAlert();
+                showExternalNotification({
+                  title: '🔔 جرس تنبيه السائق يعمل بنجاح!',
+                  message: 'ستصلك تنبيهات الطلبات الجديدة والرسائل بالصوت وإشعارات المتصفح.',
+                  url: '/'
+                });
+                toast.success('صوت الجرس وتنبيه المتصفح يعملان بنجاح! 🔔');
+              }}
               className="bg-orange-50 hover:bg-orange-100 text-orange-600 px-4 py-2 rounded-full text-xs font-bold transition flex items-center gap-1.5 shadow-sm border border-orange-200"
               title="فحص جرس التنبيهات"
             >
@@ -1048,54 +1348,131 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           </div>
         </div>
 
-        {/* Instant Push Notifications & OEM Battery Optimization Card */}
+        {/* Instant Push Notifications & Web Bell / OEM Battery Optimization Card */}
         <div className="bg-gradient-to-r from-orange-500/10 via-amber-500/10 to-emerald-500/10 border border-orange-500/20 rounded-2xl p-4 mb-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-sm">
           <div className="flex items-center gap-3">
             <span className="relative flex h-3.5 w-3.5">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-emerald-500"></span>
+              <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${isNativePlatform() || webPushPerm === 'granted' ? 'bg-emerald-400' : 'bg-amber-400'}`}></span>
+              <span className={`relative inline-flex rounded-full h-3.5 w-3.5 ${isNativePlatform() || webPushPerm === 'granted' ? 'bg-emerald-500' : 'bg-amber-500'}`}></span>
             </span>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="font-black text-xs text-gray-800">إشعارات الدفع الفوري (OneSignal + FCM):</span>
-                <span className="bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2 py-0.5 rounded-full">🟢 متصلة بدون استنزاف للبطارية</span>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-black text-xs text-gray-800">
+                  {isNativePlatform() ? 'إشعارات الدفع الفوري (OneSignal + FCM):' : 'تنبيهات المتصفح والجرس الفورية (Web Push):'}
+                </span>
+                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                  isNativePlatform() || webPushPerm === 'granted'
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-amber-100 text-amber-800'
+                }`}>
+                  {isNativePlatform()
+                    ? '🟢 متصلة بدون استنزاف للبطارية'
+                    : webPushPerm === 'granted'
+                    ? '🟢 تنبيهات الويب والجرس مفعّلة'
+                    : webPushPerm === 'denied'
+                    ? '🔴 الإشعارات محظورة من المتصفح'
+                    : '🟡 يرجى تفعيل تنبيهات المتصفح'}
+                </span>
               </div>
               <p className="text-[11px] text-gray-500 mt-0.5">
-                يصلك تنبيه فوري بالصوت والاهتزاز فور وصول أي طلب جديد أو قبول من المعتمر حتى عند إغلاق التطبيق
+                {isNativePlatform()
+                  ? 'يصلك تنبيه فوري بالصوت والاهتزاز فور وصول أي طلب جديد أو قبول من المعتمر حتى عند إغلاق التطبيق'
+                  : 'في حالة الويب: فعّل تنبيهات المتصفح ليصلك جرس الطلبات والرسائل فوراً حتى عند تصغير التبويب'}
               </p>
             </div>
           </div>
           <div className="flex items-center gap-2 w-full md:w-auto justify-end flex-wrap">
-            <button
-              onClick={() => {
-                if (typeof window !== 'undefined' && window.NativeBridge && typeof window.NativeBridge.requestIgnoreBatteryOptimizations === 'function') {
-                  window.NativeBridge.requestIgnoreBatteryOptimizations();
-                  toast.success('تم فتح شاشة تحسين البطارية - اختر "بدون قيود" لضمان وصول التنبيهات دائماً ⚡');
-                } else {
-                  toast.info('هذه الميزة تعمل داخل تطبيق أندرويد (APK)');
-                }
-              }}
-              className="px-3 py-1.5 bg-orange-500 hover:bg-orange-600 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm"
-              title="إلغاء قيود توفير الطاقة"
-            >
-              <span>⚡</span>
-              <span>استثناء قيود البطارية</span>
-            </button>
-            <button
-              onClick={() => {
-                if (typeof window !== 'undefined' && window.NativeBridge && typeof window.NativeBridge.openAutoStartSettings === 'function') {
-                  window.NativeBridge.openAutoStartSettings();
-                  toast.success('تم فتح إعدادات التشغيل التلقائي (شاومي / سامسونج / هواوي)');
-                } else {
-                  toast.info('هذه الميزة تعمل داخل تطبيق أندرويد (APK)');
-                }
-              }}
-              className="px-3 py-1.5 bg-gray-800 hover:bg-gray-900 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm"
-              title="ضبط التشغيل التلقائي للهواتف الصينية"
-            >
-              <span>⚙️</span>
-              <span>التشغيل التلقائي</span>
-            </button>
+            {isNativePlatform() ? (
+              <>
+                <button
+                  onClick={() => {
+                    if (typeof window !== 'undefined' && window.NativeBridge && typeof window.NativeBridge.requestIgnoreBatteryOptimizations === 'function') {
+                      window.NativeBridge.requestIgnoreBatteryOptimizations();
+                      toast.success('تم فتح شاشة تحسين البطارية - اختر "بدون قيود" لضمان وصول التنبيهات دائماً ⚡');
+                    } else {
+                      toast('هذه الميزة تعمل داخل تطبيق أندرويد (APK)');
+                    }
+                  }}
+                  className="px-3 py-1.5 bg-orange-500 hover:bg-orange-600 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm"
+                  title="إلغاء قيود توفير الطاقة"
+                >
+                  <span>⚡</span>
+                  <span>استثناء قيود البطارية</span>
+                </button>
+                <button
+                  onClick={() => {
+                    if (typeof window !== 'undefined' && window.NativeBridge && typeof window.NativeBridge.openAutoStartSettings === 'function') {
+                      window.NativeBridge.openAutoStartSettings();
+                      toast.success('تم فتح إعدادات التشغيل التلقائي (شاومي / سامسونج / هواوي)');
+                    } else {
+                      toast('هذه الميزة تعمل داخل تطبيق أندرويد (APK)');
+                    }
+                  }}
+                  className="px-3 py-1.5 bg-gray-800 hover:bg-gray-900 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm"
+                  title="ضبط التشغيل التلقائي للهواتف الصينية"
+                >
+                  <span>⚙️</span>
+                  <span>التشغيل التلقائي</span>
+                </button>
+              </>
+            ) : (
+              <>
+                {webPushPerm !== 'granted' && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      unlockAudio();
+                      const ok = await requestNotificationPermission({
+                        userId: driverProfile.userId || propUserId,
+                        role: 'driver',
+                        userName,
+                        driverId,
+                      });
+                      const latest = getWebPushStatus().permission;
+                      setWebPushPerm(latest);
+                      if (ok || latest === 'granted') {
+                        playBellAlert();
+                        await showExternalNotification({
+                          title: '🔔 تم تفعيل تنبيهات السائق على الويب!',
+                          message: 'ستصلك إشعارات الطلبات الجديدة والرسائل فوراً.',
+                          url: '/',
+                        });
+                        toast.success('تم تفعيل تنبيهات الويب والجرس بنجاح! 🔔');
+                      } else if (latest === 'denied') {
+                        toast.error('تم حظر الإشعارات في المتصفح — اسمح بها من أيقونة القفل بجانب الرابط.');
+                      } else {
+                        toast('يرجى الموافقة على إذن الإشعارات في المتصفح');
+                      }
+                    }}
+                    className="px-3.5 py-2 bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 text-white rounded-xl text-xs font-black transition flex items-center gap-1.5 shadow-sm"
+                  >
+                    <span>🔔</span>
+                    <span>تفعيل تنبيهات المتصفح والجرس</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    unlockAudio();
+                    playBellAlert();
+                    const sent = await showExternalNotification({
+                      title: '🔔 تجربة تنبيه السائق - مزار',
+                      message: 'الجرس وتنبيهات الويب يعملان بنجاح!',
+                      url: '/',
+                    });
+                    if (sent) {
+                      toast.success('تم إرسال إشعار المتصفح ورنّ الجرس! 🔔');
+                    } else {
+                      toast('تم رنّ الجرس! لتفعيل إشعارات المتصفح المنبثقة اضغط "تفعيل تنبيهات المتصفح".');
+                    }
+                  }}
+                  className="px-3 py-2 bg-gray-900 hover:bg-black text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm"
+                >
+                  <span>🔊</span>
+                  <span>تجربة الجرس والإشعار</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -1407,7 +1784,12 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
               {['accepted', 'picking_up', 'in_transit'].includes(activeRide.status) && (
                 <button
                   type="button"
-                  onClick={() => setIsChatOpen(true)}
+                  onClick={() => setChatTarget({
+                    orderId: activeRide.id,
+                    otherUserId: activeRide.customer_id,
+                    otherUserName: activeRide.customerName || 'المعتمر',
+                    tripSummary: `${activeRide.pickup} ← ${activeRide.dropoff}`,
+                  })}
                   className="flex-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-black py-3 px-4 rounded-2xl text-xs transition flex items-center justify-center gap-2 shadow-xs"
                 >
                   <MessageCircle size={15} /> محادثة المعتمر داخل التطبيق
@@ -1834,6 +2216,19 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           </div>
         )}
 
+        {/* Chats Section */}
+        {activeTab === 'chats' && (
+          <ConversationsPanel
+            role="driver"
+            currentUserId={driverProfile.userId || propUserId}
+            currentUserName={driverProfile.full_name || userName}
+            driverId={driverId}
+            refreshKey={chatRefreshKey}
+            onUnreadTotalChange={setUnreadChatsCount}
+            onOpenChat={(target) => setChatTarget(target)}
+          />
+        )}
+
         {/* Profile Section */}
         {activeTab === 'profile' && (
           <div className="space-y-8 pb-10">
@@ -2019,19 +2414,28 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       {/* Mobile Bottom Navigation */}
       <div className="md:hidden fixed bottom-0 left-0 right-0 bg-white border-t border-gray-100 flex justify-around p-2 z-50 shadow-[0_-10px_20px_rgba(0,0,0,0.05)]">
          <button onClick={() => setActiveTab('home')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'home' ? 'text-orange-600' : 'text-gray-400'}`}>
-           <Home size={22} />
+           <Home size={20} />
            <span className="text-[10px] font-bold">الرئيسية</span>
          </button>
+         <button onClick={() => { setActiveTab('chats'); setChatRefreshKey((k) => k + 1); }} className={`p-2 flex flex-col items-center gap-1 relative ${activeTab === 'chats' ? 'text-orange-600' : 'text-gray-400'}`}>
+           <MessageCircle size={20} />
+           <span className="text-[10px] font-bold">المحادثات</span>
+           {unreadChatsCount > 0 && (
+             <span className="absolute top-0 right-1 min-w-[16px] h-4 px-1 bg-red-600 text-white text-[9px] font-black rounded-full flex items-center justify-center">
+               {unreadChatsCount}
+             </span>
+           )}
+         </button>
          <button onClick={() => setActiveTab('offers')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'offers' ? 'text-orange-600' : 'text-gray-400'}`}>
-           <ListIcon size={22} />
+           <ListIcon size={20} />
            <span className="text-[10px] font-bold">العروض</span>
          </button>
          <button onClick={() => setActiveTab('wallet')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'wallet' ? 'text-orange-600' : 'text-gray-400'}`}>
-           <Wallet size={22} />
+           <Wallet size={20} />
            <span className="text-[10px] font-bold">المحفظة</span>
          </button>
          <button onClick={() => setActiveTab('profile')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'profile' ? 'text-orange-600' : 'text-gray-400'}`}>
-           <User size={22} />
+           <User size={20} />
            <span className="text-[10px] font-bold">حسابي</span>
          </button>
       </div>
@@ -2171,14 +2575,19 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       )}
 
       <RideChatModal
-        isOpen={isChatOpen}
-        onClose={() => setIsChatOpen(false)}
-        orderId={activeRide?.id}
+        isOpen={!!chatTarget}
+        onClose={() => {
+          setChatTarget(null);
+          setChatRefreshKey((k) => k + 1);
+        }}
+        orderId={chatTarget?.orderId}
         currentUserId={driverProfile.userId || propUserId}
         currentUserName={driverProfile.full_name || userName}
         currentUserRole="driver"
-        otherUserId={activeRide?.customer_id}
-        otherUserName={activeRide?.customerName || 'المعتمر'}
+        otherUserId={chatTarget?.otherUserId}
+        otherUserName={chatTarget?.otherUserName || 'المعتمر'}
+        tripSummary={chatTarget?.tripSummary || ''}
+        onMessagesRead={() => setChatRefreshKey((k) => k + 1)}
       />
 
     </div>

@@ -1,9 +1,11 @@
 importScripts("https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.sw.js");
 
-const CACHE_NAME = 'mazar-v4';
+const CACHE_NAME = 'mazar-v5';
 const STATIC_ASSETS = [
   '/manifest.json',
-  '/icon.svg'
+  '/logo-app.png',
+  '/logo-circle.png',
+  '/icons/icon-192.png'
 ];
 
 self.addEventListener('install', (event) => {
@@ -72,21 +74,34 @@ self.addEventListener('push', (event) => {
   if (!event.data) return;
   try {
     const rawData = event.data.json();
+    const broadcastToOpenClients = self.clients
+      .matchAll({ type: 'window', includeUncontrolled: true })
+      .then((windowClients) => {
+        for (const client of windowClients) {
+          client.postMessage({ type: 'mazar:push-received', payload: rawData });
+        }
+      })
+      .catch(() => {});
+
     // OneSignalSDK.sw.js handles its own push notifications natively
     if (rawData && (rawData.custom || rawData.onesignal || rawData.notificationId)) {
+      event.waitUntil(broadcastToOpenClients);
       return;
     }
     const options = {
       body: rawData.body || 'لديك تحديث جديد حول رحلتك',
-      icon: rawData.icon || '/icon.svg',
-      badge: '/icon.svg',
+      icon: rawData.icon || '/logo-circle.png',
+      badge: '/logo-circle.png',
       vibrate: [200, 100, 200, 100, 200],
       data: {
         url: rawData.url || '/'
       }
     };
     event.waitUntil(
-      self.registration.showNotification(rawData.title || 'مزار - إشعار جديد', options)
+      Promise.all([
+        broadcastToOpenClients,
+        self.registration.showNotification(rawData.title || 'مزار - إشعار جديد', options)
+      ])
     );
   } catch (e) {
     // Non-JSON push payload

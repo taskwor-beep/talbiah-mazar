@@ -133,7 +133,15 @@ serve(async (req) => {
         ? [String(targetUserId).trim()].filter(Boolean)
         : [];
 
-    const oneSignalPayload: Record<string, any> = {
+function normalizeWebUrl(rawUrl: string | undefined | null): string {
+  const val = (rawUrl || '').trim();
+  if (/^https:\/\//i.test(val)) return val;
+  if (/^http:\/\//i.test(val)) return val;
+  const cleanPath = val.startsWith('/') ? val : `/${val}`;
+  return `https://taskiin.vercel.app${cleanPath === '/' ? '/' : cleanPath}`;
+}
+
+const oneSignalPayload: Record<string, any> = {
       app_id: ONESIGNAL_APP_ID,
       headings: {
         ar: title || 'مزار - إشعار جديد 🚗',
@@ -143,7 +151,8 @@ serve(async (req) => {
         ar: message || 'لديك تحديث جديد في تطبيق مزار',
         en: message || 'You have a new update in Mazar App',
       },
-      url: targetUrl || '/',
+      url: normalizeWebUrl(targetUrl),
+      chrome_web_icon: 'https://taskiin.vercel.app/logo-circle.png',
       data: data || {},
       priority: 10,
       existing_android_channel_id: 'urgent_notification_channel',
@@ -184,9 +193,13 @@ serve(async (req) => {
     let osResult = await oneSignalRes.json().catch(() => ({}));
     let fallbackUsed = false;
 
+    const hasInvalidAliases = !!(osResult?.errors && !Array.isArray(osResult.errors) && osResult.errors.invalid_aliases);
     const hasUnsubscribedError = Array.isArray(osResult?.errors)
-      ? osResult.errors.some((e: any) => typeof e === 'string' && e.includes('All included players are not subscribed'))
-      : typeof osResult?.errors === 'string' && osResult.errors.includes('All included players are not subscribed');
+      ? osResult.errors.some((e: any) => typeof e === 'string' && (e.includes('All included players are not subscribed') || e.includes('not subscribed')))
+      : (typeof osResult?.errors === 'string' && osResult.errors.includes('All included players are not subscribed')) ||
+        hasInvalidAliases ||
+        !osResult?.id ||
+        osResult?.recipients === 0;
 
     // Auto-Fallback Tag Targeting when external_id sync lags in OneSignal
     if (hasUnsubscribedError && externalIds.length > 0 && externalIds.length <= 50) {

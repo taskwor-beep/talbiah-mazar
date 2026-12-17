@@ -1,5 +1,5 @@
 import React from 'react';
-import { Navigation, Facebook, Twitter, Instagram } from 'lucide-react';
+import { Facebook, Twitter, Instagram } from 'lucide-react';
 
 export default function Footer({ onJoinAsDriver }) {
   return (
@@ -7,9 +7,7 @@ export default function Footer({ onJoinAsDriver }) {
       <div className="max-w-7xl mx-auto px-6 grid md:grid-cols-4 gap-12">
         <div className="col-span-1 md:col-span-2">
           <div className="flex items-center gap-2 mb-6">
-            <div className="bg-gradient-to-br from-red-600 to-orange-500 p-2 rounded-xl text-white">
-              <Navigation size={24} />
-            </div>
+            <img src="/logo-app.png" alt="مزار" className="w-10 h-10 rounded-xl shadow-md object-cover" />
             <span className="text-2xl font-black text-white">مزار</span>
           </div>
           <p className="text-gray-400 leading-relaxed max-w-sm mb-6">

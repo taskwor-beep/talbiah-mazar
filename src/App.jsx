@@ -270,9 +270,7 @@ export default function App() {
     return (
       <div className="min-h-screen bg-orange-50 flex items-center justify-center p-6 font-sans text-center" dir="rtl">
         <div className="bg-white rounded-3xl p-8 max-w-md w-full shadow-xl border border-orange-100 space-y-5">
-          <div className="w-16 h-16 bg-emerald-100 text-emerald-600 rounded-2xl flex items-center justify-center mx-auto">
-            <ShieldCheck size={34} />
-          </div>
+          <img src="/logo-circle.png" alt="مزار" className="w-16 h-16 rounded-full mx-auto shadow-md object-cover" />
           <h2 className="text-2xl font-black text-gray-900">اكتملت العودة من بوابة الدفع</h2>
           <p className="text-sm font-bold text-gray-500">اضغط على الزر أدناه للعودة مباشرة إلى تطبيق مزار والتحقق من رحلتك.</p>
           <a
@@ -350,9 +348,7 @@ export default function App() {
           onDoubleClick={() => openAuthModal('admin_login')}
           title="مزار"
         >
-          <div className="bg-gradient-to-br from-red-600 to-orange-500 p-2 rounded-xl text-white shadow-lg">
-            <Navigation size={28} />
-          </div>
+          <img src="/logo-app.png" alt="شعار مزار" className="w-11 h-11 rounded-xl shadow-lg object-cover" />
           <span className="text-2xl font-black text-transparent bg-clip-text bg-gradient-to-r from-red-700 to-orange-600 select-none">
             مزار
           </span>
@@ -447,7 +443,7 @@ export default function App() {
               >
                 <Download size={20} />
                 <span>تحميل تطبيق مزار (APK للأندرويد)</span>
-                <span className="bg-white/20 text-[10px] px-2 py-0.5 rounded-full font-sans">v1.0</span>
+                <span className="bg-white/20 text-[10px] px-2 py-0.5 rounded-full font-sans">v2.5</span>
               </a>
               <button 
                 onClick={() => setIsOEMModalOpen(true)}
@@ -589,6 +585,7 @@ export default function App() {
             </button>
 
             <div className="relative z-10">
+              <img src="/logo-circle.png" alt="مزار" className="w-14 h-14 rounded-full shadow-md mb-3 object-cover" />
               <h2 className="text-2xl font-black mb-2 text-gray-900">
                 {authType === 'admin_login' ? 'دخول الإدارة' :
                  authType === 'pilgrim_login' ? 'تسجيل دخول المعتمر' : 

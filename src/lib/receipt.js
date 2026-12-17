@@ -35,9 +35,12 @@ export async function downloadTripReceiptPdf(trip, pilgrimName, sarToDzdRate = 6
   container.innerHTML = `
     <div style="border: 2px solid #fed7aa; border-radius: 20px; padding: 28px; background: #fffaf5;">
       <div style="display:flex; justify-content:space-between; align-items:center; border-bottom: 2px dashed #fdba74; padding-bottom: 16px; margin-bottom: 20px;">
-        <div>
-          <h1 style="margin:0; font-size:28px; color:#ea580c; font-weight:900;">مزار للتوصيل</h1>
-          <p style="margin:4px 0 0; font-size:12px; color:#6b7280;">إيصال رحلة رسمي — مكة والمدينة</p>
+        <div style="display:flex; align-items:center; gap:12px;">
+          <img src="/logo-circle.png" alt="مزار" style="width:48px;height:48px;border-radius:50%;object-fit:cover;" />
+          <div>
+            <h1 style="margin:0; font-size:28px; color:#ea580c; font-weight:900;">مزار للتوصيل</h1>
+            <p style="margin:4px 0 0; font-size:12px; color:#6b7280;">إيصال رحلة رسمي — مكة والمدينة</p>
+          </div>
         </div>
         <div style="text-align:left; font-size:12px; color:#4b5563;">
           <div style="font-weight:bold;">#${escapeHtml(String(trip.id || '').slice(0, 8))}</div>

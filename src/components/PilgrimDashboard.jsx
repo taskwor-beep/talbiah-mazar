@@ -11,8 +11,10 @@ import { supabase, SUPABASE_URL } from '../lib/supabase';
 import Footer from './Footer';
 import RideMap from './RideMap';
 import RideChatModal from './RideChatModal';
-import { playNewOrderAlert, playSuccessChime, playCancelChime } from '../lib/sound';
-import { loginOneSignalUser, isNativePlatform, requestNotificationPermission, sendPushNotification, showExternalNotification, notifyLocalTabs } from '../lib/onesignal';
+import WebNotificationBell from './WebNotificationBell';
+import ConversationsPanel from './ConversationsPanel';
+import { playNewOrderAlert, playSuccessChime, playCancelChime, playBellAlert, playChatBell, unlockAudio } from '../lib/sound';
+import { loginOneSignalUser, isNativePlatform, getWebPushStatus, requestNotificationPermission, sendPushNotification, showExternalNotification, notifyLocalTabs } from '../lib/onesignal';
 import { DESTINATIONS_DB } from '../lib/destinations';
 import { getReliablePosition } from '../lib/geo';
 import { parseSarToDzd, dzdToSar } from '../lib/currency';
@@ -64,13 +66,78 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
   });
   const [isVerifyingPayment, setIsVerifyingPayment] = useState(false);
   const [sarToDzdRate, setSarToDzdRate] = useState(65);
-  const [isChatOpen, setIsChatOpen] = useState(false);
+  const [chatTarget, setChatTarget] = useState(null); // { orderId, otherUserId, otherUserName, tripSummary }
+  const [unreadChatsCount, setUnreadChatsCount] = useState(0);
+  const [chatRefreshKey, setChatRefreshKey] = useState(0);
+  const [webPushPerm, setWebPushPerm] = useState(() => getWebPushStatus().permission);
+  const [webNotifications, setWebNotifications] = useState(() => {
+    try {
+      const uid = propUserId || localStorage.getItem('userId') || 'guest';
+      const raw = localStorage.getItem(`mazar_notifs_pilgrim_${uid}`);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
   const [ratingModal, setRatingModal] = useState(null); // { orderId, driverId, driverName }
   const [ratingValue, setRatingValue] = useState(5);
   const [ratingComment, setRatingComment] = useState('');
   const [isSubmittingRating, setIsSubmittingRating] = useState(false);
   const isConfirmingPaymentRef = React.useRef(false);
   const lastOrderStatusRef = React.useRef(null);
+  const knownChatMsgIdsRef = React.useRef(new Set());
+  const hasInitChatPollRef = React.useRef(false);
+  const pilgrimOrderIdsRef = React.useRef([]);
+  const lastBellRingRef = React.useRef(0);
+  const chatTargetRef = React.useRef(null);
+
+  useEffect(() => {
+    chatTargetRef.current = chatTarget;
+  }, [chatTarget]);
+
+  const ringBellSafe = React.useCallback((kind = 'bell') => {
+    const now = Date.now();
+    if (now - lastBellRingRef.current < 1800) return;
+    lastBellRingRef.current = now;
+    if (kind === 'chat') {
+      playChatBell();
+    } else if (kind === 'cancel') {
+      playCancelChime();
+    } else {
+      playBellAlert();
+    }
+  }, []);
+
+  const pushWebNotification = React.useCallback(({ title, message, type = 'order', orderId = null }) => {
+    const entry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      title,
+      message,
+      type,
+      orderId,
+      read: false,
+      createdAt: new Date().toISOString(),
+    };
+    setWebNotifications((prev) => {
+      const next = [entry, ...prev].slice(0, 25);
+      try {
+        const uid = propUserId || userId || localStorage.getItem('userId') || 'guest';
+        localStorage.setItem(`mazar_notifs_pilgrim_${uid}`, JSON.stringify(next));
+      } catch (_) {}
+      return next;
+    });
+  }, [propUserId, userId]);
+
+  const markAllWebNotificationsRead = React.useCallback(() => {
+    setWebNotifications((prev) => {
+      const next = prev.map((n) => ({ ...n, read: true }));
+      try {
+        const uid = propUserId || userId || localStorage.getItem('userId') || 'guest';
+        localStorage.setItem(`mazar_notifs_pilgrim_${uid}`, JSON.stringify(next));
+      } catch (_) {}
+      return next;
+    });
+  }, [propUserId, userId]);
 
   useEffect(() => {
     try {
@@ -284,7 +351,10 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
           total_amount,
           payment_method,
           payment_status,
+          driver_id,
           drivers (
+            id,
+            user_id,
             users (
               full_name,
               phone_number
@@ -296,6 +366,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
       if (data && !error) {
         setPastTrips(data);
+        pilgrimOrderIdsRef.current = data.map((o) => o.id);
       }
     } catch (err) {
       console.error('Failed to load past trips:', err);
@@ -373,7 +444,13 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
           }
         }
 
-        playSuccessChime();
+        ringBellSafe('bell');
+        pushWebNotification({
+          title: 'تم تأكيد الدفع بنجاح 💳',
+          message: 'تم تأكيد الدفع عبر Chargily! السائق في طريقه إليك.',
+          type: 'order',
+          orderId,
+        });
         toast.success('تم تأكيد الدفع بنجاح عبر Chargily! السائق في طريقه إليك 🚗💳', { id: 'confirm-payment', duration: 7000 });
         fetchData(orderId);
         fetchPastTrips();
@@ -586,11 +663,13 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       setRideStatus('driver_offered');
       setOfferedRide(data);
       if (statusChanged) {
-        playNewOrderAlert();
+        ringBellSafe('bell');
+        const msg = `قدم الكابتن ${driverName} عرضاً بقيمة ${data.total_amount} د.ج لرحلتك. راجع العرض للموافقة.`;
         toast.success(`🚗 قدم ${driverName} عرض سعر جديد (${data.total_amount} د.ج)!`, { duration: 8000 });
+        pushWebNotification({ title: '🚗 وصلك عرض سعر جديد لمشوارك!', message: msg, type: 'order', orderId: data.id });
         showExternalNotification({
           title: '🚗 وصلك عرض سعر جديد لمشوارك!',
-          message: `قدم الكابتن ${driverName} عرضاً بقيمة ${data.total_amount} د.ج لرحلتك. راجع العرض للموافقة.`,
+          message: msg,
           url: '/'
         });
       }
@@ -598,11 +677,13 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       setRideStatus('active');
       setOfferedRide(data);
       if (statusChanged) {
-        playSuccessChime();
+        ringBellSafe('bell');
+        const msg = `الكابتن ${driverName} في طريقه إلى موقعك الآن.`;
         toast.success(`🎉 تم قبول طلبك! ${driverName} في طريقه إليك`);
+        pushWebNotification({ title: 'تم قبول طلبك! السائق في طريقه إليك 🚗', message: msg, type: 'order', orderId: data.id });
         showExternalNotification({
           title: 'تم قبول طلبك! السائق في طريقه إليك 🚗',
-          message: `الكابتن ${driverName} في طريقه إلى موقعك الآن.`,
+          message: msg,
           url: '/'
         });
       }
@@ -610,11 +691,13 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       setRideStatus('active');
       setOfferedRide(data);
       if (statusChanged) {
-        playNewOrderAlert();
+        ringBellSafe('bell');
+        const msg = `الكابتن ${driverName} وصل إلى نقطة الانطلاق وبانتظارك الآن.`;
         toast.success(`🚗 وصل السائق ${driverName} إلى موقعك وهو بانتظارك الآن!`, { duration: 8000 });
+        pushWebNotification({ title: '🚗 وصل السائق إلى موقعك!', message: msg, type: 'order', orderId: data.id });
         showExternalNotification({
           title: '🚗 وصل السائق إلى موقعك!',
-          message: `الكابتن ${driverName} وصل إلى نقطة الانطلاق وبانتظارك الآن.`,
+          message: msg,
           url: '/'
         });
       }
@@ -622,11 +705,13 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       setRideStatus('active');
       setOfferedRide(data);
       if (statusChanged) {
-        playSuccessChime();
+        ringBellSafe('bell');
+        const msg = `أنتم الآن في طريقكم إلى: ${data.dropoff_address}. نتمنى لكم رحلة آمنة!`;
         toast.success('🚀 بدأت الرحلة الآن، نتمنى لكم رحلة سعيدة وآمنة!');
+        pushWebNotification({ title: '🚀 بدأت الرحلة نحو الوجهة', message: msg, type: 'order', orderId: data.id });
         showExternalNotification({
           title: '🚀 بدأت الرحلة نحو الوجهة',
-          message: `أنتم الآن في طريقكم إلى: ${data.dropoff_address}. نتمنى لكم رحلة آمنة!`,
+          message: msg,
           url: '/'
         });
       }
@@ -645,11 +730,13 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       localStorage.removeItem('mazar_chargily_checkout_url');
       setPendingPayment(null);
       if (statusChanged) {
-        playCancelChime();
+        ringBellSafe('cancel');
+        const msg = 'تم إلغاء الرحلة، يرجى طلب سائق آخر متاح.';
         toast.error('عذراً، اعتذر السائق عن تلبية هذا المشوار أو تم الإلغاء. يرجى طلب سائق آخر.');
+        pushWebNotification({ title: 'إلغاء الرحلة ⚠️', message: msg, type: 'order', orderId: data.id });
         showExternalNotification({
           title: 'إلغاء الرحلة ⚠️',
-          message: 'تم إلغاء الرحلة، يرجى طلب سائق آخر متاح.',
+          message: msg,
           url: '/'
         });
       }
@@ -665,11 +752,13 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       localStorage.removeItem('mazar_chargily_checkout_url');
       setPendingPayment(null);
       if (statusChanged) {
-        playSuccessChime();
+        ringBellSafe('bell');
+        const msg = 'تم إنهاء الرحلة بنجاح. شكراً لاختيارك مزار! نتمنى لك عمرة مقبولة وزيارة مباركة.';
         toast.success('✨ وصلت إلى وجهتك بسلامة الله. تم إنهاء الرحلة بنجاح!');
+        pushWebNotification({ title: 'وصلت إلى وجهتك بسلامة الله ✨', message: msg, type: 'order', orderId: data.id });
         showExternalNotification({
           title: 'وصلت إلى وجهتك بسلامة الله ✨',
-          message: 'تم إنهاء الرحلة بنجاح. شكراً لاختيارك مزار! نتمنى لك عمرة مقبولة وزيارة مباركة.',
+          message: msg,
           url: '/'
         });
         fetchPastTrips();
@@ -711,6 +800,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
     const handlePush = () => {
       syncActiveOrderAndDriver();
+      setChatRefreshKey((k) => k + 1);
     };
 
     syncActiveOrderAndDriver();
@@ -721,6 +811,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
         broadcastChannel = new BroadcastChannel('mazar-sync');
         broadcastChannel.onmessage = () => {
           syncActiveOrderAndDriver();
+          setChatRefreshKey((k) => k + 1);
         };
       }
     } catch (_) {}
@@ -740,6 +831,178 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       window.removeEventListener('mazar:push-received', handlePush);
     };
   }, [currentOrderId, syncActiveOrderAndDriver]);
+
+  // Global Pilgrim Chat & Web Realtime Notification Sync (works across all tabs + Web background)
+  useEffect(() => {
+    const resolvedId = propUserId || userId || localStorage.getItem('userId');
+    if (!resolvedId) return;
+
+    let cancelled = false;
+    let pollTimerId = null;
+    const isWeb = !isNativePlatform();
+
+    const syncIncomingChats = async () => {
+      try {
+        let orderIds = pilgrimOrderIdsRef.current;
+        if (!orderIds || orderIds.length === 0) {
+          const { data: ordRows } = await supabase
+            .from('orders')
+            .select('id')
+            .eq('customer_id', resolvedId)
+            .not('driver_id', 'is', null)
+            .order('created_at', { ascending: false })
+            .limit(40);
+          if (ordRows) {
+            orderIds = ordRows.map((r) => r.id);
+            pilgrimOrderIdsRef.current = orderIds;
+          }
+        }
+        if (!orderIds || orderIds.length === 0) return;
+
+        const { data: msgRows, error: msgErr } = await supabase
+          .from('ride_messages')
+          .select('id, order_id, sender_role, sender_name, message, created_at')
+          .in('order_id', orderIds)
+          .order('created_at', { ascending: false })
+          .limit(60);
+
+        if (msgErr || !msgRows) return;
+
+        let unread = 0;
+        const newlyReceived = [];
+        msgRows.forEach((m) => {
+          const isFromDriver = m.sender_role !== 'pilgrim';
+          if (isFromDriver) {
+            let lastReadAt = 0;
+            try {
+              const saved = localStorage.getItem(`mazar_chat_last_read_${m.order_id}`);
+              if (saved) lastReadAt = new Date(saved).getTime();
+            } catch (_) {}
+            const msgTime = m.created_at ? new Date(m.created_at).getTime() : 0;
+            if (msgTime > lastReadAt) unread += 1;
+          }
+
+          if (!knownChatMsgIdsRef.current.has(m.id)) {
+            knownChatMsgIdsRef.current.add(m.id);
+            if (hasInitChatPollRef.current && isFromDriver) {
+              newlyReceived.push(m);
+            }
+          }
+        });
+        hasInitChatPollRef.current = true;
+        setUnreadChatsCount(unread);
+
+        if (newlyReceived.length > 0) {
+          const latest = newlyReceived[0];
+          const isOpenForThisOrder = chatTargetRef.current?.orderId === latest.order_id;
+          setChatRefreshKey((k) => k + 1);
+          if (!isOpenForThisOrder) {
+            const title = `💬 رسالة جديدة من ${latest.sender_name || 'السائق'}`;
+            ringBellSafe('chat');
+            toast(title + ': ' + latest.message, { icon: '💬', duration: 6000 });
+            pushWebNotification({
+              title,
+              message: latest.message,
+              type: 'chat',
+              orderId: latest.order_id,
+            });
+            showExternalNotification({
+              title,
+              message: latest.message,
+              url: '/',
+            });
+          }
+        }
+      } catch (_) {}
+    };
+
+    const schedulePoll = () => {
+      if (pollTimerId) clearTimeout(pollTimerId);
+      if (cancelled) return;
+      if (!isWeb && document.visibilityState !== 'visible') return;
+      const delay = document.visibilityState === 'visible' ? 6000 : 12000;
+      pollTimerId = setTimeout(async () => {
+        if (cancelled) return;
+        await syncIncomingChats();
+        if (currentOrderId && isWeb) {
+          await syncActiveOrderAndDriver();
+        }
+        schedulePoll();
+      }, delay);
+    };
+
+    syncIncomingChats();
+    schedulePoll();
+
+    let realtimeChannel = null;
+    if (isWeb) {
+      try {
+        realtimeChannel = supabase
+          .channel(`pilgrim-web-alerts-${resolvedId}`)
+          .on(
+            'postgres_changes',
+            { event: 'UPDATE', schema: 'public', table: 'orders', filter: `customer_id=eq.${resolvedId}` },
+            () => {
+              syncActiveOrderAndDriver();
+              fetchPastTrips();
+            }
+          )
+          .on(
+            'postgres_changes',
+            { event: 'INSERT', schema: 'public', table: 'ride_messages' },
+            (payload) => {
+              const m = payload?.new;
+              if (!m) return;
+              if (pilgrimOrderIdsRef.current.includes(m.order_id) || m.order_id === currentOrderId) {
+                syncIncomingChats();
+              }
+            }
+          )
+          .subscribe();
+      } catch (_) {}
+    }
+
+    const onPush = (ev) => {
+      setWebPushPerm(getWebPushStatus().permission);
+      if (isWeb) {
+        ringBellSafe('bell');
+        const detail = ev?.detail || {};
+        if (detail?.title || detail?.body) {
+          pushWebNotification({
+            title: detail.title || 'إشعار جديد من مزار',
+            message: detail.body || detail.message || 'لديك تحديث جديد في رحلتك',
+            type: detail?.data?.type === 'chat_message' ? 'chat' : 'order',
+            orderId: detail?.data?.orderId || null,
+          });
+        }
+      }
+      syncIncomingChats();
+      syncActiveOrderAndDriver();
+    };
+
+    const onVisOrFocus = () => {
+      setWebPushPerm(getWebPushStatus().permission);
+      if (document.visibilityState === 'visible') {
+        syncIncomingChats();
+        schedulePoll();
+      }
+    };
+
+    window.addEventListener('mazar:push-received', onPush);
+    window.addEventListener('focus', onVisOrFocus);
+    document.addEventListener('visibilitychange', onVisOrFocus);
+
+    return () => {
+      cancelled = true;
+      if (pollTimerId) clearTimeout(pollTimerId);
+      if (realtimeChannel) {
+        try { supabase.removeChannel(realtimeChannel); } catch (_) {}
+      }
+      window.removeEventListener('mazar:push-received', onPush);
+      window.removeEventListener('focus', onVisOrFocus);
+      document.removeEventListener('visibilitychange', onVisOrFocus);
+    };
+  }, [propUserId, userId, currentOrderId, syncActiveOrderAndDriver, ringBellSafe, pushWebNotification]);
 
   const submitDriverRating = async (e) => {
     e.preventDefault();
@@ -1116,9 +1379,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       {/* Sidebar */}
       <aside className="w-64 bg-white border-l border-gray-100 p-6 flex flex-col fixed md:relative z-20 h-full hidden md:flex shadow-sm">
         <div className="flex items-center gap-3 mb-10 cursor-pointer hover:opacity-80 transition" onClick={onGoHome}>
-          <div className="bg-gradient-to-br from-red-600 to-orange-500 p-2 rounded-xl text-white shadow-md">
-            <Navigation size={24} />
-          </div>
+          <img src="/logo-app.png" alt="مزار" className="w-10 h-10 rounded-xl shadow-md object-cover" />
           <span className="text-2xl font-black text-transparent bg-clip-text bg-gradient-to-r from-red-700 to-orange-600">مزار</span>
         </div>
 
@@ -1149,6 +1410,24 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
             {pastTrips.length > 0 && (
               <span className="bg-gray-100 text-gray-700 text-xs px-2 py-0.5 rounded-full font-bold">
                 {pastTrips.length}
+              </span>
+            )}
+          </button>
+          <button 
+            type="button"
+            onClick={() => { setActiveTab('chats'); setChatRefreshKey((k) => k + 1); }}
+            className={`w-full flex items-center justify-between p-3 rounded-xl font-bold transition text-right ${
+              activeTab === 'chats' 
+                ? 'bg-orange-50 text-orange-600 shadow-2xs' 
+                : 'text-gray-500 hover:bg-gray-50'
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <MessageCircle size={20} /> المحادثات
+            </div>
+            {unreadChatsCount > 0 && (
+              <span className="bg-red-600 text-white text-xs px-2 py-0.5 rounded-full font-black animate-pulse">
+                {unreadChatsCount}
               </span>
             )}
           </button>
@@ -1210,10 +1489,23 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
       {/* Main Area */}
       <main className="flex-1 p-4 md:p-8 h-screen overflow-y-auto pb-24 md:pb-8">
-        <div className="flex justify-between items-center mb-8 bg-white p-4 rounded-3xl shadow-sm border border-gray-100 md:hidden">
-           <span className="text-xl font-black text-transparent bg-clip-text bg-gradient-to-r from-red-700 to-orange-600 cursor-pointer" onClick={onGoHome}>مزار</span>
+        <div className="flex justify-between items-center mb-6 bg-white p-4 rounded-3xl shadow-sm border border-gray-100 md:hidden">
+           <div className="flex items-center gap-2 cursor-pointer" onClick={onGoHome}>
+             <img src="/logo-circle.png" alt="مزار" className="w-8 h-8 rounded-full shadow-sm object-cover" />
+             <span className="text-xl font-black text-transparent bg-clip-text bg-gradient-to-r from-red-700 to-orange-600">مزار</span>
+           </div>
            <div className="flex items-center gap-2">
-              <button onClick={onLogout} className="text-red-500"><LogOut size={20} /></button>
+              <WebNotificationBell
+                notifications={webNotifications}
+                onMarkAllRead={markAllWebNotificationsRead}
+                onNotificationClick={(item) => {
+                  if (item.type === 'chat') setActiveTab('chats');
+                  else setActiveTab('book');
+                }}
+                userRole="pilgrim"
+                identity={{ userId: propUserId || userId, role: 'pilgrim', userName }}
+              />
+              <button onClick={onLogout} className="text-red-500 p-1.5"><LogOut size={20} /></button>
             </div>
         </div>
 
@@ -1222,6 +1514,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
             <h1 className="text-2xl font-black text-gray-800">
               {activeTab === 'book' && 'حجز رحلة وزيارة مزارات'}
               {activeTab === 'history' && 'سجل رحلاتي السابقة'}
+              {activeTab === 'chats' && 'محادثاتي مع السائقين'}
               {activeTab === 'payment' && 'طرق الدفع والمعاملات'}
               {activeTab === 'settings' && 'الإعدادات والملف الشخصي'}
             </h1>
@@ -1229,7 +1522,50 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
               أهلاً بك يا {userName || 'معتمرنا الكريم'} في رحاب مزار
             </p>
           </div>
+          <WebNotificationBell
+            notifications={webNotifications}
+            onMarkAllRead={markAllWebNotificationsRead}
+            onNotificationClick={(item) => {
+              if (item.type === 'chat') setActiveTab('chats');
+              else setActiveTab('book');
+            }}
+            userRole="pilgrim"
+            identity={{ userId: propUserId || userId, role: 'pilgrim', userName }}
+          />
         </div>
+
+        {!isNativePlatform() && webPushPerm !== 'granted' && (
+          <div className="bg-gradient-to-r from-orange-500/10 via-amber-500/10 to-red-500/10 border border-orange-300/60 rounded-2xl p-3.5 mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-orange-500 text-white flex items-center justify-center shrink-0 shadow-xs">
+                <Bell size={18} />
+              </div>
+              <div>
+                <p className="font-black text-xs text-gray-900">فعّل جرس التنبيهات وإشعارات المتصفح</p>
+                <p className="text-[11px] text-gray-600 font-bold">
+                  ليصلك رنين الجرس وإشعار فوري عند وصول عرض من السائق أو رسالة جديدة.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                unlockAudio();
+                const ok = await requestNotificationPermission({ userId: propUserId || userId, role: 'pilgrim', userName });
+                setWebPushPerm(getWebPushStatus().permission);
+                if (ok) {
+                  playBellAlert();
+                  toast.success('تم تفعيل تنبيهات المتصفح والجرس بنجاح! 🔔');
+                } else {
+                  toast('يرجى السماح بالإشعارات من المتصفح ليصلك التنبيه');
+                }
+              }}
+              className="bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 text-white font-black text-xs px-4 py-2.5 rounded-xl shadow-sm transition shrink-0"
+            >
+              🔔 تفعيل الجرس والإشعارات
+            </button>
+          </div>
+        )}
 
         {activeTab === 'book' && (
         <div className="grid lg:grid-cols-3 gap-6">
@@ -1596,7 +1932,12 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                     )}
                     <button
                       type="button"
-                      onClick={() => setIsChatOpen(true)}
+                      onClick={() => setChatTarget({
+                        orderId: currentOrderId,
+                        otherUserId: offeredRide?.drivers?.user_id,
+                        otherUserName: offeredRide?.drivers?.users?.full_name || 'السائق',
+                        tripSummary: `${pickup} ← ${dropoff}`,
+                      })}
                       className="flex-1 bg-blue-600 text-white font-bold py-4 px-4 rounded-2xl hover:bg-blue-700 transition shadow-md flex items-center justify-center gap-2"
                     >
                       <MessageCircle size={18} />
@@ -2010,6 +2351,21 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                                 <FileText size={14} /> إيصال PDF
                               </button>
                             )}
+                            {trip.driver_id && (
+                              <button
+                                type="button"
+                                onClick={() => setChatTarget({
+                                  orderId: trip.id,
+                                  otherUserId: trip.drivers?.user_id,
+                                  otherUserName: trip.drivers?.users?.full_name || 'السائق',
+                                  tripSummary: `${trip.pickup_address} ← ${trip.dropoff_address}`,
+                                })}
+                                className="bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-bold py-2 px-3 rounded-xl text-xs transition flex items-center justify-center gap-1.5 shrink-0"
+                                title="فتح المحادثة مع السائق"
+                              >
+                                <MessageCircle size={14} /> محادثة
+                              </button>
+                            )}
                             {trip.drivers?.users?.phone_number && (
                               <a 
                                 href={`https://wa.me/${trip.drivers.users.phone_number.replace(/\D/g, '')}`}
@@ -2018,7 +2374,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                                 className="bg-[#25D366] hover:bg-[#1eb855] text-white p-2 rounded-xl transition flex items-center justify-center shrink-0"
                                 title="مراسلة السائق على واتساب"
                               >
-                                <MessageCircle size={16} />
+                                <Phone size={16} />
                               </a>
                             )}
                           </div>
@@ -2030,6 +2386,18 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
               </div>
             )}
           </div>
+        )}
+
+        {/* View: Conversations Inbox */}
+        {activeTab === 'chats' && (
+          <ConversationsPanel
+            role="pilgrim"
+            currentUserId={propUserId || userId || localStorage.getItem('userId')}
+            currentUserName={userName}
+            refreshKey={chatRefreshKey}
+            onUnreadTotalChange={setUnreadChatsCount}
+            onOpenChat={(target) => setChatTarget(target)}
+          />
         )}
 
         {/* View: Payment Methods */}
@@ -2459,11 +2827,24 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
           </button>
           <button 
             type="button"
+            onClick={() => { setActiveTab('chats'); setChatRefreshKey((k) => k + 1); }} 
+            className={`flex-1 py-1 flex flex-col items-center gap-1 rounded-xl transition relative ${activeTab === 'chats' ? 'text-orange-600 font-black' : 'text-gray-400 font-bold'}`}
+          >
+            <MessageCircle size={20} />
+            <span className="text-[10px]">المحادثات</span>
+            {unreadChatsCount > 0 && (
+              <span className="absolute top-0 right-1/4 min-w-[16px] h-4 px-1 bg-red-600 text-white text-[9px] font-black rounded-full flex items-center justify-center">
+                {unreadChatsCount}
+              </span>
+            )}
+          </button>
+          <button 
+            type="button"
             onClick={() => setActiveTab('payment')} 
             className={`flex-1 py-1 flex flex-col items-center gap-1 rounded-xl transition ${activeTab === 'payment' ? 'text-orange-600 font-black' : 'text-gray-400 font-bold'}`}
           >
-            <CreditCard size={22} />
-            <span className="text-[11px]">طرق الدفع</span>
+            <CreditCard size={20} />
+            <span className="text-[10px]">الدفع</span>
           </button>
           <button 
             type="button"
@@ -2549,14 +2930,19 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
       {/* In-App Chat Modal */}
       <RideChatModal
-        isOpen={isChatOpen}
-        onClose={() => setIsChatOpen(false)}
-        orderId={currentOrderId}
+        isOpen={!!chatTarget}
+        onClose={() => {
+          setChatTarget(null);
+          setChatRefreshKey((k) => k + 1);
+        }}
+        orderId={chatTarget?.orderId}
         currentUserId={propUserId || userId || localStorage.getItem('userId')}
         currentUserName={userName}
         currentUserRole="pilgrim"
-        otherUserId={offeredRide?.drivers?.user_id}
-        otherUserName={offeredRide?.drivers?.users?.full_name || 'السائق'}
+        otherUserId={chatTarget?.otherUserId}
+        otherUserName={chatTarget?.otherUserName || 'السائق'}
+        tripSummary={chatTarget?.tripSummary || ''}
+        onMessagesRead={() => setChatRefreshKey((k) => k + 1)}
       />
     </div>
   );
