@@ -10,9 +10,9 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-$OneSignalAppId = Read-Host "Enter ONESIGNAL_APP_ID (press Enter for default a6871e60-16a7-424e-a111-f6a2ee2a5f78)"
+$OneSignalAppId = Read-Host "Enter ONESIGNAL_APP_ID (press Enter for default e1721f62-d261-4659-b205-28ca8e91c14c)"
 if ([string]::IsNullOrWhiteSpace($OneSignalAppId)) {
-    $OneSignalAppId = "a6871e60-16a7-424e-a111-f6a2ee2a5f78"
+    $OneSignalAppId = "e1721f62-d261-4659-b205-28ca8e91c14c"
 }
 $OneSignalRestKey = Read-Host "Enter ONESIGNAL_REST_API_KEY (from OneSignal Keys & IDs)"
 $ChargilySecretKey = Read-Host "Enter CHARGILY_SECRET_KEY (test_sk_... or live_sk_...)"

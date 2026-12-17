@@ -2,7 +2,7 @@
 // Architecture: Zero-Click Server-Side Registration + Strict Secret Isolation (No Client REST Keys)
 import { supabase } from './supabase';
 
-export const ONESIGNAL_APP_ID = import.meta.env.VITE_ONESIGNAL_APP_ID || 'a6871e60-16a7-424e-a111-f6a2ee2a5f78';
+export const ONESIGNAL_APP_ID = import.meta.env.VITE_ONESIGNAL_APP_ID || 'e1721f62-d261-4659-b205-28ca8e91c14c';
 
 let webInitRequested = false;
 let foregroundListenerBound = false;

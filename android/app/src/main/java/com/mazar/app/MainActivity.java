@@ -30,7 +30,7 @@ public class MainActivity extends BridgeActivity {
 
     public static final String URGENT_CHANNEL_ID = "urgent_notification_channel";
     public static final String DEFAULT_CHANNEL_ID = "default_notification_channel";
-    private static final String ONESIGNAL_APP_ID = "a6871e60-16a7-424e-a111-f6a2ee2a5f78";
+    private static final String ONESIGNAL_APP_ID = "e1721f62-d261-4659-b205-28ca8e91c14c";
     private static final String PREFS_NAME = "mazar_prefs";
     private static volatile String cachedFcmToken = "";
 
@@ -110,6 +110,9 @@ public class MainActivity extends BridgeActivity {
 
     private void fetchAndCacheFcmToken() {
         try {
+            if (FirebaseApp.getApps(this).isEmpty()) {
+                FirebaseApp.initializeApp(this);
+            }
             if (FirebaseApp.getApps(this).isEmpty()) {
                 return;
             }

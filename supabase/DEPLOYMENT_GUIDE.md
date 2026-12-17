@@ -28,7 +28,7 @@ supabase functions deploy send-push --no-verify-jwt
 
 ```bash
 supabase secrets set CHARGILY_SECRET_KEY="YOUR_CHARGILY_SECRET_KEY"
-supabase secrets set ONESIGNAL_APP_ID="a6871e60-16a7-424e-a111-f6a2ee2a5f78"
+supabase secrets set ONESIGNAL_APP_ID="e1721f62-d261-4659-b205-28ca8e91c14c"
 supabase secrets set ONESIGNAL_REST_API_KEY="YOUR_ONESIGNAL_REST_API_KEY"
 supabase secrets set SUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"
 supabase secrets set SUPABASE_SERVICE_ROLE_KEY="YOUR_SERVICE_ROLE_KEY"

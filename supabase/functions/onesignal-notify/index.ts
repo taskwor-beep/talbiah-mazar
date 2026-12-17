@@ -22,7 +22,7 @@ serve(async (req) => {
     } = await req.json();
 
     // 1. Strict Key Separation: Read credentials securely from backend secrets
-    const ONESIGNAL_APP_ID = Deno.env.get('ONESIGNAL_APP_ID') || 'a6871e60-16a7-424e-a111-f6a2ee2a5f78';
+    const ONESIGNAL_APP_ID = Deno.env.get('ONESIGNAL_APP_ID') || 'e1721f62-d261-4659-b205-28ca8e91c14c';
     const ONESIGNAL_REST_API_KEY = Deno.env.get('ONESIGNAL_REST_API_KEY') || '';
 
     if (!ONESIGNAL_APP_ID || !ONESIGNAL_REST_API_KEY) {

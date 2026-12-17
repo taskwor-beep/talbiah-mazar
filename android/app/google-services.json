@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "822202528907",
+    "project_id": "mazar-75104",
+    "storage_bucket": "mazar-75104.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:822202528907:android:8c4affdf15c34f4389d08e",
+        "android_client_info": {
+          "package_name": "com.mazar.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDS15A090uOlHXkBhsb9xehESM66cdIyps"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
