@@ -4,16 +4,19 @@ import {
   Navigation2, Home, Search as SearchIcon, Settings, Wallet, Download, 
   Bell, ChevronDown, Check, Building, ShieldCheck, AlertCircle, Calendar, 
   RefreshCw, Phone, MessageCircle, Car, Info, Sparkles, CheckCircle, ArrowRight, ExternalLink,
-  Pencil, Save, X, Mail
+  Pencil, Save, X, Mail, Star, FileText
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
 import Footer from './Footer';
 import RideMap from './RideMap';
+import RideChatModal from './RideChatModal';
 import { playNewOrderAlert, playSuccessChime, playCancelChime } from '../lib/sound';
-import { loginOneSignalUser, requestNotificationPermission, sendPushNotification, showExternalNotification } from '../lib/onesignal';
+import { loginOneSignalUser, isNativePlatform, requestNotificationPermission, sendPushNotification, showExternalNotification } from '../lib/onesignal';
 import { DESTINATIONS_DB } from '../lib/destinations';
 import { getReliablePosition } from '../lib/geo';
+import { parseSarToDzd, dzdToSar } from '../lib/currency';
+import { downloadTripReceiptPdf } from '../lib/receipt';
 
 export default function PilgrimDashboard({ userName: initialUserName, userId: propUserId, onLogout, onGoHome, onUpdateUserName }) {
   const [userName, setUserName] = useState(initialUserName || '');
@@ -60,6 +63,12 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     }
   });
   const [isVerifyingPayment, setIsVerifyingPayment] = useState(false);
+  const [sarToDzdRate, setSarToDzdRate] = useState(65);
+  const [isChatOpen, setIsChatOpen] = useState(false);
+  const [ratingModal, setRatingModal] = useState(null); // { orderId, driverId, driverName }
+  const [ratingValue, setRatingValue] = useState(5);
+  const [ratingComment, setRatingComment] = useState('');
+  const [isSubmittingRating, setIsSubmittingRating] = useState(false);
   const isConfirmingPaymentRef = React.useRef(false);
   const lastOrderStatusRef = React.useRef(null);
 
@@ -395,17 +404,6 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
   };
 
   useEffect(() => {
-    if (!pendingPayment?.checkoutId || !pendingPayment?.orderId) return;
-
-    // Continuous polling every 3 seconds while payment is pending
-    const interval = setInterval(() => {
-      verifyAndConfirmPayment(pendingPayment.checkoutId, pendingPayment.orderId, false);
-    }, 3000);
-
-    return () => clearInterval(interval);
-  }, [pendingPayment?.checkoutId, pendingPayment?.orderId]);
-
-  useEffect(() => {
     const handleFocusOrResume = () => {
       const cid = localStorage.getItem('mazar_chargily_checkout_id');
       const oid = localStorage.getItem('mazar_pending_chargily_order_id');
@@ -414,7 +412,21 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       }
     };
 
+    const handleDeepLinkPayment = (e) => {
+      const detail = e?.detail || {};
+      const cid = localStorage.getItem('mazar_chargily_checkout_id');
+      const oid = detail.order_id || localStorage.getItem('mazar_pending_chargily_order_id');
+      if (detail.payment_status === 'failed') {
+        toast.error('لم تكتمل عملية الدفع عبر شارجيلي. يمكنك المحاولة مجدداً أو اختيار الدفع نقداً.');
+        return;
+      }
+      if (cid && oid) {
+        verifyAndConfirmPayment(cid, oid, true);
+      }
+    };
+
     window.addEventListener('focus', handleFocusOrResume);
+    window.addEventListener('mazar:payment-callback', handleDeepLinkPayment);
     const handleVis = () => {
       if (document.visibilityState === 'visible') handleFocusOrResume();
     };
@@ -422,11 +434,24 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
     return () => {
       window.removeEventListener('focus', handleFocusOrResume);
+      window.removeEventListener('mazar:payment-callback', handleDeepLinkPayment);
       document.removeEventListener('visibilitychange', handleVis);
     };
   }, []);
 
   const fetchData = async (forcedOrderId = null) => {
+    // Fetch exchange rate from admin_settings
+    try {
+      const { data: rateRow } = await supabase
+        .from('admin_settings')
+        .select('value')
+        .eq('key', 'exchange_rate')
+        .maybeSingle();
+      if (rateRow?.value) {
+        setSarToDzdRate(parseSarToDzd(rateRow.value, 65));
+      }
+    } catch (_) {}
+
     // Fetch approved packages with their nested steps and driver details
     const { data, error } = await supabase
       .from('driver_packages')
@@ -472,7 +497,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
     if (targetOrderId) {
       const { data: directOrder } = await supabase.from('orders')
-        .select('*, drivers(users(full_name, phone_number))')
+        .select('*, drivers(user_id, users(full_name, phone_number))')
         .eq('id', targetOrderId)
         .maybeSingle();
       if (directOrder && ['pending', 'pending_driver_approval', 'driver_offered', 'accepted', 'picking_up', 'in_transit'].includes(directOrder.status)) {
@@ -492,7 +517,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       }
       if (resolvedCustomerId) {
         const { data: activeOrder } = await supabase.from('orders')
-          .select('*, drivers(users(full_name, phone_number))')
+          .select('*, drivers(user_id, users(full_name, phone_number))')
           .eq('customer_id', resolvedCustomerId)
           .in('status', ['pending', 'pending_driver_approval', 'driver_offered', 'accepted', 'picking_up', 'in_transit'])
           .order('created_at', { ascending: false })
@@ -532,13 +557,13 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     }
   };
 
-  // Visibility-Aware Foreground-Only Sync (Zero Supabase Realtime!)
+  // Event-Driven & Visibility Sync (ZERO setInterval, ZERO Supabase Realtime!)
   const syncActiveOrderAndDriver = React.useCallback(async () => {
     if (!currentOrderId) return;
 
     const { data } = await supabase
       .from('orders')
-      .select('*, drivers(current_latitude, current_longitude, users(full_name, phone_number))')
+      .select('*, drivers(user_id, current_latitude, current_longitude, users(full_name, phone_number))')
       .eq('id', currentOrderId)
       .maybeSingle();
 
@@ -648,6 +673,11 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
           url: '/'
         });
         fetchPastTrips();
+        if (data.driver_id) {
+          setRatingValue(5);
+          setRatingComment('');
+          setRatingModal({ orderId: data.id, driverId: data.driver_id, driverName });
+        }
       }
     }
   }, [currentOrderId]);
@@ -655,43 +685,64 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
   useEffect(() => {
     if (!currentOrderId) return;
 
-    let timerId = null;
-
-    const startTimer = () => {
-      if (timerId) clearInterval(timerId);
-      if (document.visibilityState !== 'visible') return;
-      const intervalMs = rideStatus === 'active' ? 5000 : 8000;
-      timerId = setInterval(() => {
-        if (document.visibilityState === 'visible') {
-          syncActiveOrderAndDriver();
-        }
-      }, intervalMs);
-    };
-
     const handleResumeOrPush = () => {
       if (document.visibilityState === 'visible') {
         syncActiveOrderAndDriver();
-        startTimer();
-      } else if (timerId) {
-        clearInterval(timerId);
-        timerId = null;
       }
     };
 
     syncActiveOrderAndDriver();
-    startTimer();
 
     document.addEventListener('visibilitychange', handleResumeOrPush);
     window.addEventListener('focus', handleResumeOrPush);
     window.addEventListener('mazar:push-received', syncActiveOrderAndDriver);
 
     return () => {
-      if (timerId) clearInterval(timerId);
       document.removeEventListener('visibilitychange', handleResumeOrPush);
       window.removeEventListener('focus', handleResumeOrPush);
       window.removeEventListener('mazar:push-received', syncActiveOrderAndDriver);
     };
-  }, [currentOrderId, rideStatus, syncActiveOrderAndDriver]);
+  }, [currentOrderId, syncActiveOrderAndDriver]);
+
+  const submitDriverRating = async (e) => {
+    e.preventDefault();
+    if (!ratingModal?.orderId || !ratingModal?.driverId) return;
+    setIsSubmittingRating(true);
+    try {
+      const targetCustomerId = propUserId || userId || localStorage.getItem('userId');
+      const { error } = await supabase.from('ride_ratings').insert([
+        {
+          order_id: ratingModal.orderId,
+          driver_id: ratingModal.driverId,
+          customer_id: targetCustomerId || null,
+          rating: ratingValue,
+          comment: ratingComment.trim() || null
+        }
+      ]);
+
+      if (error && error.code !== '23505') {
+        throw error;
+      }
+
+      // Compute updated average driver rating
+      const { data: allRatings } = await supabase
+        .from('ride_ratings')
+        .select('rating')
+        .eq('driver_id', ratingModal.driverId);
+
+      if (allRatings && allRatings.length > 0) {
+        const avg = allRatings.reduce((s, r) => s + Number(r.rating || 5), 0) / allRatings.length;
+        await supabase.from('drivers').update({ rating: Number(avg.toFixed(2)) }).eq('id', ratingModal.driverId);
+      }
+
+      toast.success('شكراً لتقييمك! بارك الله فيك 🌟');
+      setRatingModal(null);
+    } catch (err) {
+      toast.error('تعذر حفظ التقييم: ' + (err.message || 'تأكد من تشغيل supabase_upgrade_v2.sql'));
+    } finally {
+      setIsSubmittingRating(false);
+    }
+  };
 
   const handleRequestRide = async (type = 'search', predefinedData = null) => {
     let finalPickup = pickup;
@@ -831,8 +882,9 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
       const redirectBase = isLocalhost ? frontendBase : window.location.origin;
 
-      const successRedirectUrl = `${redirectBase}/?payment_status=success&order_id=${currentOrderId}`;
-      const failureRedirectUrl = `${redirectBase}/?payment_status=failed&order_id=${currentOrderId}`;
+      const appFlag = isNativePlatform() ? '&from_app=1' : '';
+      const successRedirectUrl = `${redirectBase}/?payment_status=success&order_id=${currentOrderId}${appFlag}`;
+      const failureRedirectUrl = `${redirectBase}/?payment_status=failed&order_id=${currentOrderId}${appFlag}`;
 
       const { data, error } = await supabase.functions.invoke('chargily-checkout', {
         body: {
@@ -1475,17 +1527,27 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                     </div>
                   </div>
 
-                  {/* WhatsApp direct contact with Driver */}
-                  {offeredRide?.drivers?.users?.phone_number && (
-                    <a 
-                      href={`https://wa.me/${offeredRide.drivers.users.phone_number.replace(/\D/g, '')}`} 
-                      target="_blank" 
-                      rel="noopener noreferrer" 
-                      className="w-full bg-[#25D366] text-white font-bold py-4 rounded-2xl hover:bg-[#1da851] transition shadow-md flex items-center justify-center gap-2 mb-4"
+                  {/* WhatsApp & In-App Chat direct contact with Driver */}
+                  <div className="flex flex-col sm:flex-row gap-3 mb-4">
+                    {offeredRide?.drivers?.users?.phone_number && (
+                      <a 
+                        href={`https://wa.me/${offeredRide.drivers.users.phone_number.replace(/\D/g, '')}`} 
+                        target="_blank" 
+                        rel="noopener noreferrer" 
+                        className="flex-1 bg-[#25D366] text-white font-bold py-4 px-4 rounded-2xl hover:bg-[#1da851] transition shadow-md flex items-center justify-center gap-2"
+                      >
+                        <span>تواصل عبر واتساب</span>
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setIsChatOpen(true)}
+                      className="flex-1 bg-blue-600 text-white font-bold py-4 px-4 rounded-2xl hover:bg-blue-700 transition shadow-md flex items-center justify-center gap-2"
                     >
-                      <span>تواصل عبر واتساب مع السائق</span>
-                    </a>
-                  )}
+                      <MessageCircle size={18} />
+                      <span>محادثة السائق داخل التطبيق</span>
+                    </button>
+                  </div>
 
                   <button onClick={cancelRequest} className="w-full bg-red-100 text-red-600 font-black py-4 rounded-2xl hover:bg-red-200 transition">
                     إلغاء الطلب
@@ -1856,7 +1918,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                               </span>
                               {trip.total_amount > 0 && (
                                 <span className="text-[11px] text-gray-400 font-bold block">
-                                  ≈ {(trip.total_amount * 0.028).toFixed(2)} ريال سعودي
+                                  ≈ {dzdToSar(trip.total_amount, sarToDzdRate)} ريال سعودي
                                 </span>
                               )}
                             </div>
@@ -1871,10 +1933,28 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                                 setActiveTab('book');
                                 toast.success('تم ملء تفاصيل الرحلة، يمكنك الآن إتمام الحجز!');
                               }}
-                              className="w-full bg-white hover:bg-orange-50 text-orange-600 border border-orange-200 font-bold py-2 px-3 rounded-xl text-xs transition flex items-center justify-center gap-1.5 shadow-2xs"
+                              className="flex-1 bg-white hover:bg-orange-50 text-orange-600 border border-orange-200 font-bold py-2 px-3 rounded-xl text-xs transition flex items-center justify-center gap-1.5 shadow-2xs"
                             >
-                              <RefreshCw size={14} /> إعادة طلب هذه الرحلة
+                              <RefreshCw size={14} /> إعادة طلب
                             </button>
+                            {isDelivered && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const tId = toast.loading('جاري تجهيز الإيصال...');
+                                  try {
+                                    await downloadTripReceiptPdf(trip, userName, sarToDzdRate);
+                                    toast.success('تم تحميل إيصال الرحلة (PDF)!', { id: tId });
+                                  } catch (e) {
+                                    toast.error('تعذر إنشاء الإيصال', { id: tId });
+                                  }
+                                }}
+                                className="bg-slate-800 hover:bg-slate-900 text-white font-bold py-2 px-3 rounded-xl text-xs transition flex items-center justify-center gap-1.5 shadow-2xs shrink-0"
+                                title="تحميل إيصال الرحلة PDF"
+                              >
+                                <FileText size={14} /> إيصال PDF
+                              </button>
+                            )}
                             {trip.drivers?.users?.phone_number && (
                               <a 
                                 href={`https://wa.me/${trip.drivers.users.phone_number.replace(/\D/g, '')}`}
@@ -2344,6 +2424,85 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
           <Footer />
         </div>
       </main>
+
+      {/* Post-Trip Driver Rating Modal */}
+      {ratingModal && (
+        <div className="fixed inset-0 z-[170] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4" dir="rtl">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-8 shadow-2xl relative border border-orange-100">
+            <button
+              type="button"
+              onClick={() => setRatingModal(null)}
+              className="absolute top-4 left-4 p-2 text-gray-400 hover:text-gray-700 bg-gray-50 rounded-full"
+            >
+              <X size={18} />
+            </button>
+
+            <div className="text-center mb-6">
+              <div className="w-16 h-16 bg-yellow-100 text-yellow-500 rounded-2xl flex items-center justify-center mx-auto mb-3 shadow-sm">
+                <Star size={32} className="fill-yellow-400" />
+              </div>
+              <h3 className="text-2xl font-black text-gray-800">كيف كانت رحلتك؟</h3>
+              <p className="text-xs font-bold text-gray-500 mt-1">
+                قيّم تجربتك مع السائق {ratingModal.driverName} لمساعدتنا على تحسين الخدمة
+              </p>
+            </div>
+
+            <form onSubmit={submitDriverRating} className="space-y-5">
+              <div className="flex justify-center gap-2" dir="ltr">
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <button
+                    key={star}
+                    type="button"
+                    onClick={() => setRatingValue(star)}
+                    className="p-2 transition transform hover:scale-110"
+                  >
+                    <Star
+                      size={34}
+                      className={star <= ratingValue ? 'text-yellow-400 fill-yellow-400' : 'text-gray-300'}
+                    />
+                  </button>
+                ))}
+              </div>
+
+              <textarea
+                value={ratingComment}
+                onChange={(e) => setRatingComment(e.target.value)}
+                placeholder="اكتب ملاحظتك أو دعاءً للسائق (اختياري)..."
+                className="w-full bg-gray-50 border border-gray-200 rounded-2xl p-3 text-sm font-bold outline-none focus:border-orange-500 resize-none h-24"
+              />
+
+              <div className="flex gap-3">
+                <button
+                  type="button"
+                  onClick={() => setRatingModal(null)}
+                  className="w-1/3 bg-gray-100 text-gray-600 font-bold py-3.5 rounded-2xl hover:bg-gray-200 transition"
+                >
+                  تخطي
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingRating}
+                  className="flex-1 bg-gradient-to-r from-orange-500 to-red-500 text-white font-black py-3.5 rounded-2xl shadow-lg hover:opacity-95 transition disabled:opacity-50"
+                >
+                  {isSubmittingRating ? 'جاري الإرسال...' : 'إرسال التقييم ⭐'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* In-App Chat Modal */}
+      <RideChatModal
+        isOpen={isChatOpen}
+        onClose={() => setIsChatOpen(false)}
+        orderId={currentOrderId}
+        currentUserId={propUserId || userId || localStorage.getItem('userId')}
+        currentUserName={userName}
+        currentUserRole="pilgrim"
+        otherUserId={offeredRide?.drivers?.user_id}
+        otherUserName={offeredRide?.drivers?.users?.full_name || 'السائق'}
+      />
     </div>
   );
 }

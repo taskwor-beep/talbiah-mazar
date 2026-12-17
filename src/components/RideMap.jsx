@@ -64,6 +64,20 @@ function isValidCoordPair(coords) {
   );
 }
 
+async function fetchOsrmRoute(fromCoords, toCoords, signal) {
+  const url = `https://router.project-osrm.org/route/v1/driving/${fromCoords[1]},${fromCoords[0]};${toCoords[1]},${toCoords[0]}?overview=full&geometries=geojson`;
+  const res = await fetch(url, { signal });
+  if (!res.ok) return null;
+  const data = await res.json();
+  const route = data?.routes?.[0];
+  if (!route?.geometry?.coordinates?.length) return null;
+  return {
+    latlngs: route.geometry.coordinates.map(([lng, lat]) => [lat, lng]),
+    distanceKm: (route.distance / 1000).toFixed(1),
+    durationMin: Math.max(1, Math.round(route.duration / 60)),
+  };
+}
+
 export default function RideMap({
   pickupAddress = '',
   dropoffAddress = '',
@@ -81,11 +95,16 @@ export default function RideMap({
   const [geocodedDropoff, setGeocodedDropoff] = useState(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [currentFocus, setCurrentFocus] = useState(null);
+  const [routeInfo, setRouteInfo] = useState(null); // { distanceKm, durationMin }
+  const [osrmTripPath, setOsrmTripPath] = useState(null);
+  const [osrmDriverPath, setOsrmDriverPath] = useState(null);
 
   const pCoordsRef = useRef(null);
   const dCoordsRef = useRef(null);
   const dvrCoordsRef = useRef(null);
   const boundsPointsRef = useRef([]);
+  const lastOsrmTripKeyRef = useRef('');
+  const lastOsrmDriverKeyRef = useRef('');
 
   const pickupMarkerRef = useRef(null);
   const dropoffMarkerRef = useRef(null);
@@ -143,6 +162,62 @@ export default function RideMap({
       isMounted = false;
     };
   }, [pickupAddress, dropoffAddress, pickupCoords, dropoffCoords]);
+
+  // Fetch real OSRM road route & ETA whenever endpoints change (~100m rounded key)
+  useEffect(() => {
+    const pCoords = isValidCoordPair(pickupCoords)
+      ? pickupCoords
+      : geocodedPickup || resolveKnownOrExtractedCoords(pickupAddress);
+    const dCoords = isValidCoordPair(dropoffCoords)
+      ? dropoffCoords
+      : geocodedDropoff || resolveKnownOrExtractedCoords(dropoffAddress);
+    const validDriverCoords = isValidCoordPair(driverCoords) ? driverCoords : null;
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 6000);
+
+    async function loadOsrmRoutes() {
+      // 1. Pickup -> Dropoff route
+      if (pCoords && dCoords) {
+        const tripKey = `${pCoords[0].toFixed(3)},${pCoords[1].toFixed(3)}->${dCoords[0].toFixed(3)},${dCoords[1].toFixed(3)}`;
+        if (tripKey !== lastOsrmTripKeyRef.current) {
+          lastOsrmTripKeyRef.current = tripKey;
+          try {
+            const res = await fetchOsrmRoute(pCoords, dCoords, controller.signal);
+            if (res) {
+              setOsrmTripPath(res.latlngs);
+              if (!validDriverCoords) {
+                setRouteInfo({ distanceKm: res.distanceKm, durationMin: res.durationMin });
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
+      // 2. Driver -> Active Target (Pickup or Dropoff if in_transit)
+      const targetPoint = rideStatus === 'in_transit' && dCoords ? dCoords : pCoords;
+      if (validDriverCoords && targetPoint) {
+        const dvrKey = `${validDriverCoords[0].toFixed(3)},${validDriverCoords[1].toFixed(3)}->${targetPoint[0].toFixed(3)},${targetPoint[1].toFixed(3)}`;
+        if (dvrKey !== lastOsrmDriverKeyRef.current) {
+          lastOsrmDriverKeyRef.current = dvrKey;
+          try {
+            const res = await fetchOsrmRoute(validDriverCoords, targetPoint, controller.signal);
+            if (res) {
+              setOsrmDriverPath(res.latlngs);
+              setRouteInfo({ distanceKm: res.distanceKm, durationMin: res.durationMin });
+            }
+          } catch (_) {}
+        }
+      }
+    }
+
+    loadOsrmRoutes();
+
+    return () => {
+      clearTimeout(timeoutId);
+      controller.abort();
+    };
+  }, [pickupAddress, dropoffAddress, driverCoords, pickupCoords, dropoffCoords, geocodedPickup, geocodedDropoff, rideStatus]);
 
   // Handle fullscreen resize
   useEffect(() => {
@@ -219,7 +294,7 @@ export default function RideMap({
     const safePickupLabel = escapeHtml(pickupAddress || 'الموقع الحالي للمعتمر');
     const safeDropoffLabel = escapeHtml(dropoffAddress || 'الوجهة المحددة');
 
-    // 1. Pickup Marker (update in place if exists)
+    // 1. Pickup Marker
     if (pCoords) {
       const pickupPopupHtml = `
         <div dir="rtl" style="text-align: right; font-family: inherit; min-width: 170px;">
@@ -261,7 +336,7 @@ export default function RideMap({
       pickupMarkerRef.current = null;
     }
 
-    // 2. Dropoff Marker (update in place if exists)
+    // 2. Dropoff Marker
     if (dCoords) {
       const dropoffPopupHtml = `
         <div dir="rtl" style="text-align: right; font-family: inherit; min-width: 170px;">
@@ -302,7 +377,7 @@ export default function RideMap({
       dropoffMarkerRef.current = null;
     }
 
-    // 3. Driver Marker (smoothly move with setLatLng without closing open popups!)
+    // 3. Driver Marker
     if (validDriverCoords) {
       if (driverMarkerRef.current) {
         driverMarkerRef.current.setLatLng(validDriverCoords);
@@ -324,8 +399,8 @@ export default function RideMap({
           .addTo(map)
           .bindPopup(`
             <div dir="rtl" style="text-align: right; font-family: inherit; min-width: 170px;">
-              <div style="font-weight: 900; color: #ea580c; font-size: 13px; margin-bottom: 3px;">🚗 موقع السائق المباشر (GPS)</div>
-              <div style="font-size: 11px; color: #4b5563; font-weight: bold;">يتم تحديث موقع السيارة مباشرة أثناء السير</div>
+              <div style="font-weight: 900; color: #ea580c; font-size: 13px; margin-bottom: 3px;">🚗 موقع السائق (GPS)</div>
+              <div style="font-size: 11px; color: #4b5563; font-weight: bold;">يتم تحديث الموقع عند التحولات والتحديث</div>
             </div>
           `, { autoPan: true, autoPanPadding: [30, 30] });
 
@@ -341,16 +416,18 @@ export default function RideMap({
       driverMarkerRef.current = null;
     }
 
-    // 4. Route Polyline (Pickup -> Dropoff)
+    // 4. Pickup -> Dropoff Polyline (OSRM real road or fallback straight dashed)
     if (pCoords && dCoords) {
+      const tripPts = osrmTripPath || [pCoords, dCoords];
       if (routeLineRef.current) {
-        routeLineRef.current.setLatLngs([pCoords, dCoords]);
+        routeLineRef.current.setLatLngs(tripPts);
+        routeLineRef.current.setStyle({ dashArray: osrmTripPath ? null : '8, 8' });
       } else {
-        routeLineRef.current = L.polyline([pCoords, dCoords], {
+        routeLineRef.current = L.polyline(tripPts, {
           color: '#ea580c',
           weight: 4,
-          opacity: 0.8,
-          dashArray: '8, 8'
+          opacity: 0.75,
+          dashArray: osrmTripPath ? null : '8, 8'
         }).addTo(map);
       }
     } else if (routeLineRef.current) {
@@ -358,20 +435,20 @@ export default function RideMap({
       routeLineRef.current = null;
     }
 
-    // 5. Driver Approach/Trip Line:
-    // If in_transit, connect Driver -> Dropoff; otherwise Driver -> Pickup
+    // 5. Driver -> Target Polyline (OSRM real road or fallback)
     const targetPoint = rideStatus === 'in_transit' && dCoords ? dCoords : pCoords;
     const lineColor = rideStatus === 'in_transit' ? '#10b981' : '#2563eb';
     if (validDriverCoords && targetPoint) {
+      const dvrPts = osrmDriverPath || [validDriverCoords, targetPoint];
       if (driverLineRef.current) {
-        driverLineRef.current.setLatLngs([validDriverCoords, targetPoint]);
-        driverLineRef.current.setStyle({ color: lineColor });
+        driverLineRef.current.setLatLngs(dvrPts);
+        driverLineRef.current.setStyle({ color: lineColor, dashArray: osrmDriverPath ? null : '5, 5' });
       } else {
-        driverLineRef.current = L.polyline([validDriverCoords, targetPoint], {
+        driverLineRef.current = L.polyline(dvrPts, {
           color: lineColor,
-          weight: 3.5,
-          opacity: 0.85,
-          dashArray: '5, 5'
+          weight: 4,
+          opacity: 0.9,
+          dashArray: osrmDriverPath ? null : '5, 5'
         }).addTo(map);
       }
     } else if (driverLineRef.current) {
@@ -387,7 +464,6 @@ export default function RideMap({
       totalPoints: boundsPoints.length
     });
 
-    // Fit map ONLY once initially (or smoothly follow driver when user chose driver focus)
     if (!hasInitialFittedRef.current && boundsPoints.length > 0) {
       if (boundsPoints.length > 1) {
         map.fitBounds(L.latLngBounds(boundsPoints), { padding: [50, 50], maxZoom: 16 });
@@ -413,7 +489,7 @@ export default function RideMap({
     return () => {
       clearTimeout(invTimer);
     };
-  }, [pickupAddress, dropoffAddress, driverCoords, pickupCoords, dropoffCoords, geocodedPickup, geocodedDropoff, rideStatus]);
+  }, [pickupAddress, dropoffAddress, driverCoords, pickupCoords, dropoffCoords, geocodedPickup, geocodedDropoff, rideStatus, osrmTripPath, osrmDriverPath]);
 
   useEffect(() => {
     return () => {
@@ -510,7 +586,7 @@ export default function RideMap({
 
           <div className="pointer-events-auto bg-white/95 backdrop-blur px-3.5 py-1.5 rounded-full text-xs font-black text-gray-800 shadow-lg border border-gray-200 flex items-center gap-2">
             <span className={`w-2.5 h-2.5 rounded-full ${activePoints.hasDriver ? 'bg-orange-500 animate-pulse' : 'bg-green-500'}`}></span>
-            <span>{activePoints.hasDriver ? '🚗 تتبع السائق مباشر' : '📍 مسار الرحلة'}</span>
+            <span>{routeInfo ? `🛣️ ${routeInfo.distanceKm} كم • ⏱️ ${routeInfo.durationMin} د` : activePoints.hasDriver ? '🚗 موقع السائق' : '📍 مسار الرحلة'}</span>
           </div>
         </div>
       ) : (
@@ -527,7 +603,7 @@ export default function RideMap({
 
           <div className="absolute top-3 right-3 z-[400] bg-white/95 backdrop-blur px-3 py-1.5 rounded-full text-xs font-black text-gray-800 shadow-sm border border-gray-100 flex items-center gap-1.5">
             <span className={`w-2.5 h-2.5 rounded-full ${activePoints.hasDriver ? 'bg-orange-500 animate-pulse' : 'bg-green-500'}`}></span>
-            {activePoints.hasDriver ? '🚗 تتبع مباشر' : '📍 المسار'}
+            {routeInfo ? `🛣️ ${routeInfo.distanceKm} كم • ⏱️ ${routeInfo.durationMin} دقيقة` : activePoints.hasDriver ? '🚗 موقع السائق' : '📍 المسار'}
           </div>
         </>
       )}
@@ -543,7 +619,7 @@ export default function RideMap({
                   ? 'bg-orange-500 text-white shadow-md ring-2 ring-orange-300'
                   : 'bg-orange-50 hover:bg-orange-100 text-orange-700'
               }`}
-              title="الانتقال إلى موقع السائق وتتبعه"
+              title="الانتقال إلى موقع السائق"
             >
               <span>🚗</span>
               <span>موقع السائق</span>

@@ -10,6 +10,7 @@ import GlobalPopups from './components/GlobalPopups';
 import OEMBatteryModal from './components/OEMBatteryModal';
 import DeveloperDiagnosticsModal from './components/DeveloperDiagnosticsModal';
 import { loginOneSignalUser, logoutOneSignal, requestNotificationPermission } from './lib/onesignal';
+import { hashPassword, verifyPassword } from './lib/auth';
 
 export default function App() {
   const [pickup, setPickup] = useState('');
@@ -27,6 +28,7 @@ export default function App() {
   const [deferredPrompt, setDeferredPrompt] = useState(null);
   const [isOEMModalOpen, setIsOEMModalOpen] = useState(false);
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
+  const [appReturnDeepLink, setAppReturnDeepLink] = useState(null);
 
   React.useEffect(() => {
     const handleBeforeInstall = (e) => {
@@ -86,9 +88,23 @@ export default function App() {
 
   React.useEffect(() => {
     const search = window.location.search;
+    const params = new URLSearchParams(search);
     if (search.includes('admin') && !isLoggedIn) {
       openAuthModal('admin_login');
-    } else if (search.includes('payment_status')) {
+    } else if (params.has('payment_status')) {
+      const pStatus = params.get('payment_status') || 'success';
+      const oId = params.get('order_id') || '';
+      const fromApp = params.get('from_app') === '1';
+
+      if (fromApp && !window.NativeBridge) {
+        const deepLink = `mazar://payment-callback?payment_status=${encodeURIComponent(pStatus)}&order_id=${encodeURIComponent(oId)}`;
+        setAppReturnDeepLink(deepLink);
+        try {
+          window.location.href = deepLink;
+        } catch (_) {}
+        return;
+      }
+
       const savedUserId = localStorage.getItem('userId');
       if (savedUserId) {
         setIsLoggedIn(true);
@@ -126,21 +142,22 @@ export default function App() {
     try {
       if (authType === 'pilgrim_register' || authType === 'driver_register') {
         const role = authType === 'driver_register' ? 'driver' : 'pilgrim';
-        
+        const hashedPassword = await hashPassword(passwordInput);
+
         const { data, error } = await supabase.from('users').insert([{
           full_name: nameInput,
           phone_number: phoneInput,
-          password_hash: passwordInput,
+          password_hash: hashedPassword,
           role: role
         }]).select().single();
-        
+
         if (error) throw error;
-        
+
         if (role === 'driver') {
-           const vehicleSelect = e.target.querySelector('select').value;
-           await supabase.from('drivers').insert([{ user_id: data.id, vehicle_type: vehicleSelect }]);
+          const vehicleSelect = e.target.querySelector('select').value;
+          await supabase.from('drivers').insert([{ user_id: data.id, vehicle_type: vehicleSelect }]);
         }
-        
+
         setUserId(data.id);
         setUserName(data.full_name);
         setUserRole(data.role);
@@ -151,44 +168,72 @@ export default function App() {
         setCurrentView('dashboard');
         closeAuthModal();
 
-        // Principle 4: OneSignal login with external_id (UUID)
         loginOneSignalUser(data.id, data.role, data.full_name);
-
         toast.success('تم إنشاء الحساب بنجاح!', { id: toastId });
-      } else if (authType === 'admin_login' && phoneInput === 'admin' && passwordInput === 'admin') {
-         // Mock admin login - authorized developer
-         setUserName('المدير العام');
-         setUserRole('admin');
-         setUserEmail('madaniameur26@gmail.com');
-         localStorage.setItem('userEmail', 'madaniameur26@gmail.com');
-         setIsLoggedIn(true);
-         setCurrentView('dashboard');
-         closeAuthModal();
-         loginOneSignalUser('admin_master', 'admin', 'المدير العام');
-         toast.success('تم تسجيل الدخول كمدير', { id: toastId });
+      } else if (authType === 'admin_login') {
+        const cleanIdentifier = phoneInput.trim();
+        const { data: adminUser, error: adminErr } = await supabase
+          .from('users')
+          .select('*')
+          .eq('role', 'admin')
+          .or(`phone_number.eq.${cleanIdentifier},email.eq.${cleanIdentifier}`)
+          .limit(1)
+          .maybeSingle();
+
+        if (adminErr || !adminUser) {
+          throw new Error('بيانات دخول الإدارة غير صحيحة');
+        }
+
+        const { valid, needsUpgrade } = await verifyPassword(passwordInput, adminUser.password_hash);
+        if (!valid) {
+          throw new Error('كلمة مرور الإدارة غير صحيحة');
+        }
+
+        if (needsUpgrade) {
+          const upgraded = await hashPassword(passwordInput);
+          supabase.from('users').update({ password_hash: upgraded }).eq('id', adminUser.id).then(() => {});
+        }
+
+        setUserId(adminUser.id);
+        setUserName(adminUser.full_name || 'المدير العام');
+        setUserRole('admin');
+        setUserEmail(adminUser.email || 'madaniameur26@gmail.com');
+        localStorage.setItem('userId', adminUser.id);
+        localStorage.setItem('userEmail', adminUser.email || 'madaniameur26@gmail.com');
+        setIsLoggedIn(true);
+        setCurrentView('dashboard');
+        closeAuthModal();
+        loginOneSignalUser(adminUser.id, 'admin', adminUser.full_name || 'المدير العام');
+        toast.success('تم تسجيل الدخول كمدير بنجاح', { id: toastId });
       } else {
-         const { data, error } = await supabase.from('users')
-           .select('*')
-           .eq('phone_number', phoneInput)
-           .eq('password_hash', passwordInput)
-           .single();
-           
-         if (error || !data) throw new Error('رقم الهاتف أو كلمة المرور غير صحيحة');
-         
-         setUserId(data.id);
-         setUserName(data.full_name);
-         setUserRole(data.role);
-         setUserEmail(data.email || '');
-         localStorage.setItem('userId', data.id);
-         localStorage.setItem('userEmail', data.email || '');
-         setIsLoggedIn(true);
-         setCurrentView('dashboard');
-         closeAuthModal();
+        const { data, error } = await supabase
+          .from('users')
+          .select('*')
+          .eq('phone_number', phoneInput.trim())
+          .maybeSingle();
 
-         // Principle 4: OneSignal login with external_id (UUID)
-         loginOneSignalUser(data.id, data.role, data.full_name);
+        if (error || !data) throw new Error('رقم الهاتف أو كلمة المرور غير صحيحة');
 
-         toast.success('تم تسجيل الدخول بنجاح!', { id: toastId });
+        const { valid, needsUpgrade } = await verifyPassword(passwordInput, data.password_hash);
+        if (!valid) throw new Error('رقم الهاتف أو كلمة المرور غير صحيحة');
+
+        if (needsUpgrade) {
+          const upgraded = await hashPassword(passwordInput);
+          supabase.from('users').update({ password_hash: upgraded }).eq('id', data.id).then(() => {});
+        }
+
+        setUserId(data.id);
+        setUserName(data.full_name);
+        setUserRole(data.role);
+        setUserEmail(data.email || '');
+        localStorage.setItem('userId', data.id);
+        localStorage.setItem('userEmail', data.email || '');
+        setIsLoggedIn(true);
+        setCurrentView('dashboard');
+        closeAuthModal();
+
+        loginOneSignalUser(data.id, data.role, data.full_name);
+        toast.success('تم تسجيل الدخول بنجاح!', { id: toastId });
       }
     } catch (err) {
       toast.error(err.message || 'حدث خطأ غير متوقع', { id: toastId });
@@ -220,6 +265,33 @@ export default function App() {
       openAuthModal('pilgrim_login');
     }
   };
+
+  if (appReturnDeepLink) {
+    return (
+      <div className="min-h-screen bg-orange-50 flex items-center justify-center p-6 font-sans text-center" dir="rtl">
+        <div className="bg-white rounded-3xl p-8 max-w-md w-full shadow-xl border border-orange-100 space-y-5">
+          <div className="w-16 h-16 bg-emerald-100 text-emerald-600 rounded-2xl flex items-center justify-center mx-auto">
+            <ShieldCheck size={34} />
+          </div>
+          <h2 className="text-2xl font-black text-gray-900">اكتملت العودة من بوابة الدفع</h2>
+          <p className="text-sm font-bold text-gray-500">اضغط على الزر أدناه للعودة مباشرة إلى تطبيق مزار والتحقق من رحلتك.</p>
+          <a
+            href={appReturnDeepLink}
+            className="block w-full bg-gradient-to-r from-orange-500 to-red-600 text-white font-black py-4 rounded-2xl shadow-lg"
+          >
+            العودة إلى تطبيق مزار 📲
+          </a>
+          <button
+            type="button"
+            onClick={() => setAppReturnDeepLink(null)}
+            className="text-xs font-bold text-gray-400 hover:text-gray-600"
+          >
+            المتابعة في المتصفح
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (isLoggedIn && currentView === 'dashboard') {
     return (
@@ -551,7 +623,7 @@ export default function App() {
                     type="tel" 
                     autoComplete="username"
                     className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition text-left"
-                    placeholder={authType === 'admin_login' ? "admin" : "+966 5X XXX XXXX"}
+                    placeholder={authType === 'admin_login' ? "رقم هاتف الإدارة أو البريد" : "+966 5X XXX XXXX"}
                     dir="ltr"
                   />
                   {authType === 'pilgrim_register' && (

@@ -62,7 +62,6 @@ export default function AdminLiveMap() {
   const [selectedOrderId, setSelectedOrderId] = useState(null);
   const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'in_transit' | 'approaching'
   const [showIdleDrivers, setShowIdleDrivers] = useState(true);
-  const [autoRefresh, setAutoRefresh] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
 
@@ -99,44 +98,26 @@ export default function AdminLiveMap() {
     }
   }, []);
 
-  // Foreground-only auto-refresh (6s) paused when tab hidden
+  // Event-driven & visibility sync (ZERO setInterval, ZERO Realtime!)
   useEffect(() => {
     fetchLiveTrips();
-    if (!autoRefresh) return;
-
-    let timerId = null;
-    const startTimer = () => {
-      if (timerId) clearInterval(timerId);
-      if (document.visibilityState !== 'visible') return;
-      timerId = setInterval(() => {
-        if (document.visibilityState === 'visible') {
-          fetchLiveTrips();
-        }
-      }, 6000);
-    };
 
     const handleVis = () => {
       if (document.visibilityState === 'visible') {
         fetchLiveTrips();
-        startTimer();
-      } else if (timerId) {
-        clearInterval(timerId);
-        timerId = null;
       }
     };
 
-    startTimer();
     document.addEventListener('visibilitychange', handleVis);
     window.addEventListener('focus', handleVis);
     window.addEventListener('mazar:push-received', fetchLiveTrips);
 
     return () => {
-      if (timerId) clearInterval(timerId);
       document.removeEventListener('visibilitychange', handleVis);
       window.removeEventListener('focus', handleVis);
       window.removeEventListener('mazar:push-received', fetchLiveTrips);
     };
-  }, [autoRefresh, fetchLiveTrips]);
+  }, [fetchLiveTrips]);
 
   const filteredOrders = activeOrders.filter((o) => {
     if (statusFilter === 'in_transit') return o.status === 'in_transit';
@@ -419,13 +400,6 @@ export default function AdminLiveMap() {
               <Clock size={12} /> آخر تحديث: {lastUpdated.toLocaleTimeString('ar-DZ')}
             </span>
           )}
-          <button
-            type="button"
-            onClick={() => setAutoRefresh((v) => !v)}
-            className={`px-3 py-2 rounded-xl text-xs font-black transition border ${autoRefresh ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-gray-100 border-gray-200 text-gray-600'}`}
-          >
-            {autoRefresh ? '🟢 تحديث تلقائي (6ث)' : '⏸️ تحديث متوقف'}
-          </button>
           <button
             type="button"
             onClick={fetchLiveTrips}

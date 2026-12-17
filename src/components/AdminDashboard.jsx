@@ -1,14 +1,17 @@
 import React, { useState, useEffect } from 'react';
-import { Users, UserPlus, Settings, List as ListIcon, Check, X, Megaphone, Smartphone, Star, Search, Shield, Save, Percent, Send, MapPin, Wrench } from 'lucide-react';
+import { Users, UserPlus, Settings, List as ListIcon, Check, X, Megaphone, Smartphone, Star, Search, Shield, Save, Percent, Send, MapPin, Wrench, Wallet } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
 import Footer from './Footer';
 import AdminLiveMap from './AdminLiveMap';
 import { sendPushNotification } from '../lib/onesignal';
+import { parseSarToDzd, dzdToSar } from '../lib/currency';
 
 export default function AdminDashboard({ userName, userEmail, onOpenDiagnostics, onLogout, onGoHome }) {
   const [activeTab, setActiveTab] = useState('live_map');
   const [searchQuery, setSearchQuery] = useState('');
+  const [settlements, setSettlements] = useState([]);
+  const [settlementsTableMissing, setSettlementsTableMissing] = useState(false);
   
   const [users, setUsers] = useState([]);
   const [driverRequests, setDriverRequests] = useState([]);
@@ -82,9 +85,29 @@ export default function AdminDashboard({ userName, userEmail, onOpenDiagnostics,
       if (settingsData && settingsData.length > 0) {
         const newSettings = { ...settings };
         settingsData.forEach(s => {
-          if (newSettings[s.key]) newSettings[s.key] = s.value;
+          if (s.key === 'exchange_rate') {
+            const parsedRate = parseSarToDzd(s.value, 65);
+            newSettings.exchange_rate = { sar_to_dzd: parsedRate, dzd_to_sar: parsedRate };
+          } else if (newSettings[s.key]) {
+            newSettings[s.key] = s.value;
+          }
         });
         setSettings(newSettings);
+      }
+
+      // Fetch driver settlement requests
+      const { data: settData, error: settErr } = await supabase
+        .from('driver_settlements')
+        .select('*, drivers(users(full_name, phone_number))')
+        .order('created_at', { ascending: false });
+
+      if (settErr) {
+        if (settErr.code === '42P01' || settErr.message?.includes('driver_settlements')) {
+          setSettlementsTableMissing(true);
+        }
+      } else if (settData) {
+        setSettlementsTableMissing(false);
+        setSettlements(settData);
       }
     } catch (error) {
       console.error('Error fetching data:', error);
@@ -167,10 +190,14 @@ export default function AdminDashboard({ userName, userEmail, onOpenDiagnostics,
   };
 
   const saveSettings = async (key) => {
-    const value = settings[key];
+    let value = settings[key];
+    if (key === 'exchange_rate') {
+      const rate = Number(value?.sar_to_dzd) || 65;
+      value = { sar_to_dzd: rate, dzd_to_sar: rate };
+    }
     
     // Check if it exists
-    const { data } = await supabase.from('admin_settings').select('id').eq('key', key).single();
+    const { data } = await supabase.from('admin_settings').select('id').eq('key', key).maybeSingle();
     
     if (data) {
       await supabase.from('admin_settings').update({ value }).eq('key', key);
@@ -178,6 +205,32 @@ export default function AdminDashboard({ userName, userEmail, onOpenDiagnostics,
       await supabase.from('admin_settings').insert([{ key, value }]);
     }
     toast.success('تم حفظ الإعدادات بنجاح');
+  };
+
+  const handleSettlementDecision = async (item, nextStatus) => {
+    const { error } = await supabase
+      .from('driver_settlements')
+      .update({ status: nextStatus, processed_at: new Date().toISOString() })
+      .eq('id', item.id);
+
+    if (error) {
+      return toast.error('تعذر تحديث حالة التسوية: ' + error.message);
+    }
+
+    setSettlements((prev) => prev.map((s) => (s.id === item.id ? { ...s, status: nextStatus } : s)));
+    toast.success(nextStatus === 'approved' ? 'تمت الموافقة على التسوية ✅' : 'تم رفض طلب التسوية');
+
+    if (item.user_id) {
+      sendPushNotification({
+        title: nextStatus === 'approved' ? '✅ تمت تسوية طلبك المالي' : '❌ تحديث حول طلب التسوية',
+        message:
+          nextStatus === 'approved'
+            ? `وافقت الإدارة على طلب تسوية الرصيد (${item.amount_dzd} د.ج) عبر ${item.ccp_number}.`
+            : `تم رفض طلب تسوية الرصيد (${item.amount_dzd} د.ج). تواصل مع الإدارة لمزيد من التفاصيل.`,
+        targetUserId: item.user_id,
+        targetUrl: '/',
+      }).catch(() => {});
+    }
   };
 
   const toggleSetting = (key) => {
@@ -252,6 +305,17 @@ export default function AdminDashboard({ userName, userEmail, onOpenDiagnostics,
             {offers.length > 0 && <span className="bg-red-500 text-white text-xs px-2 py-1 rounded-full mr-auto">{offers.length}</span>}
           </button>
           <button 
+            onClick={() => setActiveTab('settlements')}
+            className={`w-full flex items-center gap-3 p-3 rounded-xl font-bold transition ${activeTab === 'settlements' ? 'bg-orange-500 text-white' : 'text-slate-400 hover:bg-slate-800'}`}
+          >
+            <Wallet size={20} /> التسويات المالية
+            {settlements.filter(s => s.status === 'pending').length > 0 && (
+              <span className="bg-red-500 text-white text-xs px-2 py-1 rounded-full mr-auto">
+                {settlements.filter(s => s.status === 'pending').length}
+              </span>
+            )}
+          </button>
+          <button 
             onClick={() => setActiveTab('settings')}
             className={`w-full flex items-center gap-3 p-3 rounded-xl font-bold transition ${activeTab === 'settings' ? 'bg-orange-500 text-white' : 'text-slate-400 hover:bg-slate-800'}`}
           >
@@ -303,6 +367,7 @@ export default function AdminDashboard({ userName, userEmail, onOpenDiagnostics,
             {activeTab === 'users' && 'المسجلون في المنصة'}
             {activeTab === 'drivers' && 'مراجعة طلبات انضمام السائقين'}
             {activeTab === 'offers' && 'مراجعة عروض السائقين'}
+            {activeTab === 'settlements' && 'إدارة طلبات تسوية السائقين 💰'}
             {activeTab === 'settings' && 'إعدادات النوافذ المنبثقة والإعلانات'}
             {activeTab === 'broadcast' && 'بث إشعارات عامة فورية (OneSignal Push)'}
           </h1>
@@ -422,7 +487,7 @@ export default function AdminDashboard({ userName, userEmail, onOpenDiagnostics,
                     <h3 className="text-xl font-black text-slate-800 mb-2">{offer.title}</h3>
                     <p className="text-slate-500 text-sm mb-4">{offer.details}</p>
                     <div className="text-2xl font-black text-transparent bg-clip-text bg-gradient-to-r from-red-600 to-orange-500">
-                      {offer.priceDZD} د.ج <span className="text-sm font-bold text-slate-400">({(offer.priceDZD / (settings.exchange_rate?.sar_to_dzd || 35)).toFixed(2)} ريال)</span>
+                      {offer.priceDZD} د.ج <span className="text-sm font-bold text-slate-400">({dzdToSar(offer.priceDZD, settings.exchange_rate?.sar_to_dzd || 65)} ريال)</span>
                     </div>
                   </div>
                   <div className="flex gap-3 w-full md:w-auto">
@@ -438,6 +503,61 @@ export default function AdminDashboard({ userName, userEmail, onOpenDiagnostics,
                     ) : (
                       <span className={`px-4 py-2 rounded-xl font-bold ${offer.status === 'approved' ? 'bg-green-100 text-green-600' : 'bg-red-100 text-red-600'}`}>
                         {offer.status === 'approved' ? 'تم الاعتماد' : 'مرفوض'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* Settlements Tab */}
+        {activeTab === 'settlements' && (
+          <div className="space-y-6">
+            {settlementsTableMissing ? (
+              <div className="bg-amber-50 border border-amber-200 rounded-3xl p-8 text-center text-amber-900 font-bold">
+                جدول التسويات (`driver_settlements`) غير مفعّل بعد في Supabase. يرجى تشغيل ملف `supabase_upgrade_v2.sql` في SQL Editor.
+              </div>
+            ) : settlements.length === 0 ? (
+              <div className="text-center p-12 bg-white rounded-3xl border border-dashed border-gray-300">
+                <Wallet size={48} className="mx-auto text-gray-300 mb-4" />
+                <p className="text-gray-500 text-lg">لا توجد طلبات تسوية مالية حالياً.</p>
+              </div>
+            ) : (
+              settlements.map((item) => (
+                <div key={item.id} className="bg-white p-6 rounded-3xl shadow-sm border border-gray-100 flex flex-col md:flex-row justify-between items-center gap-6">
+                  <div>
+                    <div className="flex items-center gap-2 mb-1.5 flex-wrap">
+                      <span className="font-black text-lg text-slate-800">{item.drivers?.users?.full_name || 'سائق مزار'}</span>
+                      <span className="text-xs bg-slate-100 text-slate-600 px-2.5 py-1 rounded-full font-bold" dir="ltr">
+                        {item.drivers?.users?.phone_number || ''}
+                      </span>
+                    </div>
+                    <p className="text-sm font-bold text-slate-600">حساب CCP / RIP: <span dir="ltr" className="font-mono">{item.ccp_number}</span></p>
+                    {item.notes && <p className="text-xs text-slate-500 mt-1">ملاحظات: {item.notes}</p>}
+                    <p className="text-xl font-black text-orange-600 mt-2">{item.amount_dzd} د.ج</p>
+                  </div>
+
+                  <div className="flex items-center gap-3 w-full md:w-auto">
+                    {item.status === 'pending' ? (
+                      <>
+                        <button
+                          onClick={() => handleSettlementDecision(item, 'rejected')}
+                          className="flex-1 md:flex-none px-5 py-3 bg-slate-100 hover:bg-red-100 hover:text-red-600 text-slate-600 rounded-xl font-bold transition flex items-center justify-center gap-1.5"
+                        >
+                          <X size={18} /> رفض
+                        </button>
+                        <button
+                          onClick={() => handleSettlementDecision(item, 'approved')}
+                          className="flex-1 md:flex-none px-6 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold transition flex items-center justify-center gap-1.5 shadow-sm"
+                        >
+                          <Check size={18} /> اعتماد التسوية
+                        </button>
+                      </>
+                    ) : (
+                      <span className={`px-4 py-2 rounded-xl font-bold text-sm ${item.status === 'approved' ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
+                        {item.status === 'approved' ? 'تمت التسوية ✅' : 'مرفوض'}
                       </span>
                     )}
                   </div>
@@ -785,6 +905,10 @@ export default function AdminDashboard({ userName, userEmail, onOpenDiagnostics,
          <button onClick={() => setActiveTab('offers')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'offers' ? 'text-red-600' : 'text-gray-400'}`}>
            <ListIcon size={22} />
            <span className="text-[10px] font-bold">العروض</span>
+         </button>
+         <button onClick={() => setActiveTab('settlements')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'settlements' ? 'text-red-600' : 'text-gray-400'}`}>
+           <Wallet size={22} />
+           <span className="text-[10px] font-bold">التسويات</span>
          </button>
          <button onClick={() => setActiveTab('settings')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'settings' ? 'text-red-600' : 'text-gray-400'}`}>
            <Settings size={22} />

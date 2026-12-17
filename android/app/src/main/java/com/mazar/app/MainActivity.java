@@ -18,6 +18,7 @@ import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.webkit.JavascriptInterface;
+import org.json.JSONObject;
 import androidx.core.app.NotificationCompat;
 import com.getcapacitor.BridgeActivity;
 import com.google.firebase.FirebaseApp;
@@ -52,6 +53,38 @@ public class MainActivity extends BridgeActivity {
 
         // 5. Expose NativeBridge to WebView
         setupNativeBridge();
+
+        // 6. Handle payment deep link if launched via mazar://payment-callback
+        handlePaymentDeepLink(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handlePaymentDeepLink(intent);
+    }
+
+    private void handlePaymentDeepLink(Intent intent) {
+        try {
+            if (intent == null || intent.getData() == null) return;
+            Uri uri = intent.getData();
+            if ("mazar".equals(uri.getScheme()) && "payment-callback".equals(uri.getHost())) {
+                String pStatus = uri.getQueryParameter("payment_status");
+                String oId = uri.getQueryParameter("order_id");
+                JSONObject detail = new JSONObject();
+                detail.put("payment_status", pStatus != null ? pStatus : "success");
+                detail.put("order_id", oId != null ? oId : "");
+                final String js = "window.dispatchEvent(new CustomEvent('mazar:payment-callback', { detail: " + detail.toString() + " }));";
+                if (this.bridge != null && this.bridge.getWebView() != null) {
+                    this.bridge.getWebView().post(() -> {
+                        if (this.bridge != null && this.bridge.getWebView() != null) {
+                            this.bridge.getWebView().evaluateJavascript(js, null);
+                        }
+                    });
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     @Override

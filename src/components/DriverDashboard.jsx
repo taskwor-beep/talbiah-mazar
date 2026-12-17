@@ -1,12 +1,15 @@
 import React, { useState, useEffect } from 'react';
-import { MapPin, Navigation, DollarSign, LogOut, Check, X as CloseIcon, Car, Home, List as ListIcon, Wallet, Plus, Trash2, AlertCircle, Volume2, User, Phone, ShieldCheck, Key, RefreshCw, Send, CheckCircle2, Clock, ArrowDownLeft, ArrowUpRight, Percent, Award, Sparkles, CreditCard, ChevronRight, FileText, CheckCircle, Star } from 'lucide-react';
+import { MapPin, Navigation, DollarSign, LogOut, Check, X as CloseIcon, Car, Home, List as ListIcon, Wallet, Plus, Trash2, AlertCircle, Volume2, User, Phone, ShieldCheck, Key, RefreshCw, Send, CheckCircle2, Clock, ArrowDownLeft, ArrowUpRight, Percent, Award, Sparkles, CreditCard, ChevronRight, FileText, CheckCircle, Star, MessageCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
 import Footer from './Footer';
 import RideMap from './RideMap';
+import RideChatModal from './RideChatModal';
 import { playNewOrderAlert, playSuccessChime, playUrgentAlert, playCancelChime } from '../lib/sound';
 import { loginOneSignalUser, requestNotificationPermission, showExternalNotification, sendPushNotification } from '../lib/onesignal';
 import { getReliablePosition } from '../lib/geo';
+import { hashPassword } from '../lib/auth';
+import { parseSarToDzd, dzdToSar } from '../lib/currency';
 
 export default function DriverDashboard({ userName, userId: propUserId, onLogout, onGoHome }) {
   const [isOnline, setIsOnline] = useState(true);
@@ -48,9 +51,12 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
   // Driver Wallet & Platform Commission State
   const [walletOrders, setWalletOrders] = useState([]);
   const [commissionRate, setCommissionRate] = useState(10);
+  const [sarToDzdRate, setSarToDzdRate] = useState(65);
+  const [settlementHistory, setSettlementHistory] = useState([]);
   const [isSettlementModalOpen, setIsSettlementModalOpen] = useState(false);
   const [settlementForm, setSettlementForm] = useState({ ccp_number: '', notes: '' });
   const [isSubmittingSettlement, setIsSubmittingSettlement] = useState(false);
+  const [isChatOpen, setIsChatOpen] = useState(false);
   
   // New Offer State
   const [newOffer, setNewOffer] = useState({ title: '', priceDZD: '', details: '' });
@@ -74,24 +80,13 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     dismissedOrderIdsRef.current = dismissedOrderIds;
   }, [dismissedOrderIds]);
 
-  // Track driver live GPS only when there is an active ride (throttled DB writes every 5s)
+  // Local-only GPS preview on driver map (ZERO automatic DB writes or periodic uploads)
   useEffect(() => {
     if (!navigator.geolocation || !activeRide?.id || !isOnline) return;
 
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
-        const coords = [pos.coords.latitude, pos.coords.longitude];
-        setMyDriverCoords(coords);
-
-        const now = Date.now();
-        if (driverId && now - lastGpsUploadRef.current >= 5000) {
-          lastGpsUploadRef.current = now;
-          supabase.from('drivers').update({
-            current_latitude: coords[0],
-            current_longitude: coords[1],
-            is_online: true
-          }).eq('id', driverId).then(() => {});
-        }
+        setMyDriverCoords([pos.coords.latitude, pos.coords.longitude]);
       },
       (err) => {
         console.warn('Driver GPS watch error:', err);
@@ -102,7 +97,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     return () => {
       navigator.geolocation.clearWatch(watchId);
     };
-  }, [driverId, activeRide?.id, isOnline]);
+  }, [activeRide?.id, isOnline]);
 
   useEffect(() => {
     const currentUserId = propUserId || localStorage.getItem('userId');
@@ -170,14 +165,24 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       return;
     }
 
-    // Fetch platform commission percentage from admin_settings
+    // Fetch platform commission & exchange rate from admin_settings
     try {
-      const { data: commData } = await supabase.from('admin_settings').select('value').eq('key', 'platform_commission').maybeSingle();
-      if (commData?.value?.percentage != null) {
-        setCommissionRate(Number(commData.value.percentage));
+      const { data: settingsRows } = await supabase
+        .from('admin_settings')
+        .select('key, value')
+        .in('key', ['platform_commission', 'exchange_rate']);
+      if (settingsRows) {
+        const commRow = settingsRows.find(r => r.key === 'platform_commission');
+        if (commRow?.value?.percentage != null) {
+          setCommissionRate(Number(commRow.value.percentage));
+        }
+        const rateRow = settingsRows.find(r => r.key === 'exchange_rate');
+        if (rateRow?.value) {
+          setSarToDzdRate(parseSarToDzd(rateRow.value, 65));
+        }
       }
     } catch (e) {
-      console.warn('Failed to load platform commission:', e);
+      console.warn('Failed to load admin settings:', e);
     }
 
     if (currentDriverId) {
@@ -313,50 +318,43 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           rating: currentDriverRating
         });
       }
+
+      // Fetch driver settlement history if table exists
+      try {
+        const { data: settData, error: settErr } = await supabase
+          .from('driver_settlements')
+          .select('*')
+          .eq('driver_id', currentDriverId)
+          .order('created_at', { ascending: false });
+        if (!settErr && settData) {
+          setSettlementHistory(settData);
+        }
+      } catch (_) {}
     }
   };
 
-  // Visibility-Aware Foreground-Only Sync (Zero Supabase Realtime!)
+  // Event-Driven & Visibility Sync (ZERO setInterval, ZERO Realtime!)
   useEffect(() => {
     if (!driverId || !isOnline) return;
-
-    let timerId = null;
-    const intervalMs = activeRide?.status === 'driver_offered' ? 6000 : 10000;
-
-    const startTimer = () => {
-      if (timerId) clearInterval(timerId);
-      if (document.visibilityState !== 'visible') return;
-      timerId = setInterval(() => {
-        if (document.visibilityState === 'visible') {
-          fetchDriverData();
-        }
-      }, intervalMs);
-    };
 
     const handleResumeOrPush = () => {
       if (document.visibilityState === 'visible') {
         fetchDriverData();
-        startTimer();
-      } else if (timerId) {
-        clearInterval(timerId);
-        timerId = null;
       }
     };
 
     fetchDriverData();
-    startTimer();
 
     document.addEventListener('visibilitychange', handleResumeOrPush);
     window.addEventListener('focus', handleResumeOrPush);
     window.addEventListener('mazar:push-received', fetchDriverData);
 
     return () => {
-      if (timerId) clearInterval(timerId);
       document.removeEventListener('visibilitychange', handleResumeOrPush);
       window.removeEventListener('focus', handleResumeOrPush);
       window.removeEventListener('mazar:push-received', fetchDriverData);
     };
-  }, [driverId, isOnline, activeRide?.id, activeRide?.status]);
+  }, [driverId, isOnline]);
 
   const addOffer = async (e) => {
     e.preventDefault();
@@ -617,6 +615,20 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
   const notifyArrival = async () => {
     if (!activeRide) return;
     toast.loading('جاري إشعار المعتمر بوصولك...', { id: 'status-update' });
+
+    // Milestone GPS update on arrival
+    try {
+      const fresh = await getReliablePosition();
+      if (fresh && driverId) {
+        setMyDriverCoords([fresh.lat, fresh.lng]);
+        await supabase.from('drivers').update({
+          current_latitude: fresh.lat,
+          current_longitude: fresh.lng,
+          is_online: true
+        }).eq('id', driverId);
+      }
+    } catch (_) {}
+
     const { error } = await supabase.from('orders').update({ status: 'picking_up' }).eq('id', activeRide.id);
     if (!error) {
       toast.success('تم إشعار المعتمر بوصولك إلى الموقع! 🚗', { id: 'status-update' });
@@ -637,6 +649,20 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
   const startRide = async () => {
     if (!activeRide) return;
     toast.loading('جاري بدء المشوار...', { id: 'status-update' });
+
+    // Milestone GPS update on trip start
+    try {
+      const fresh = await getReliablePosition();
+      if (fresh && driverId) {
+        setMyDriverCoords([fresh.lat, fresh.lng]);
+        await supabase.from('drivers').update({
+          current_latitude: fresh.lat,
+          current_longitude: fresh.lng,
+          is_online: true
+        }).eq('id', driverId);
+      }
+    } catch (_) {}
+
     const { error } = await supabase.from('orders').update({ status: 'in_transit' }).eq('id', activeRide.id);
     if (!error) {
       toast.success('بدأت الرحلة بنجاح! رافقتكم السلامة 🚀', { id: 'status-update' });
@@ -771,7 +797,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           phone_number: trimmedPhone
         };
         if (profileForm.new_password && profileForm.new_password.trim().length >= 3) {
-          userUpdates.password_hash = profileForm.new_password.trim();
+          userUpdates.password_hash = await hashPassword(profileForm.new_password.trim());
         }
         const { error: userErr } = await supabase.from('users').update(userUpdates).eq('id', driverProfile.userId);
         if (userErr) throw userErr;
@@ -812,11 +838,35 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     }
     setIsSubmittingSettlement(true);
     try {
-      toast.success('تم إرسال طلب تسوية الحساب إلى إدارة مزار بنجاح! سيتم التواصل معك عبر الواتساب لإتمام التحويل 📲', { duration: 6000 });
+      const { error } = await supabase.from('driver_settlements').insert([
+        {
+          driver_id: driverId,
+          user_id: driverProfile.userId || propUserId || null,
+          amount_dzd: Number(netSettlementBalance.toFixed(2)),
+          ccp_number: settlementForm.ccp_number.trim(),
+          notes: settlementForm.notes?.trim() || null,
+          status: 'pending'
+        }
+      ]);
+
+      if (error) {
+        throw error;
+      }
+
+      sendPushNotification({
+        title: '💰 طلب تسوية مالية جديد من سائق',
+        message: `طلب السائق ${driverProfile.full_name || userName} تسوية رصيد (${netSettlementBalance.toFixed(0)} د.ج) عبر ${settlementForm.ccp_number.trim()}.`,
+        targetRole: 'admin',
+        targetUrl: '/',
+        data: { type: 'settlement_request', driverId }
+      }).catch(() => {});
+
+      toast.success('تم حفظ وإرسال طلب التسوية إلى إدارة مزار بنجاح! 📲', { duration: 6000 });
       setIsSettlementModalOpen(false);
       setSettlementForm({ ccp_number: '', notes: '' });
+      fetchDriverData();
     } catch (err) {
-      toast.error('حدث خطأ أثناء إرسال طلب التسوية');
+      toast.error('تعذر حفظ الطلب: تأكد من تشغيل supabase_upgrade_v2.sql (' + (err.message || '') + ')');
     } finally {
       setIsSubmittingSettlement(false);
     }
@@ -1053,7 +1103,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
                     <label className="block text-sm font-bold text-gray-700 mb-1">الثمن بالدينار الجزائري</label>
                     <input type="number" value={newOffer.priceDZD} onChange={e => setNewOffer({...newOffer, priceDZD: e.target.value})} className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-2 outline-none focus:border-orange-500" required />
                     {newOffer.priceDZD && (
-                      <p className="text-xs text-green-600 mt-1 font-bold">يظهر للمعتمر: ≈ {(newOffer.priceDZD * 0.028).toFixed(2)} ريال سعودي</p>
+                      <p className="text-xs text-green-600 mt-1 font-bold">يظهر للمعتمر: ≈ {dzdToSar(newOffer.priceDZD, sarToDzdRate)} ريال سعودي</p>
                     )}
                   </div>
                   <div>
@@ -1182,6 +1232,34 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
                 </div>
               </div>
             </div>
+
+            {/* Settlement Requests History */}
+            {settlementHistory.length > 0 && (
+              <div className="bg-white rounded-3xl p-6 md:p-8 shadow-sm border border-gray-100">
+                <h3 className="text-xl font-black text-gray-800 mb-4">طلبات التسوية المرسلة</h3>
+                <div className="space-y-3">
+                  {settlementHistory.map((item) => (
+                    <div key={item.id} className="bg-gray-50 p-4 rounded-2xl border border-gray-100 flex items-center justify-between flex-wrap gap-3">
+                      <div>
+                        <p className="font-black text-sm text-gray-800">حساب CCP/RIP: <span dir="ltr">{item.ccp_number}</span></p>
+                        {item.notes && <p className="text-xs text-gray-500 mt-0.5">{item.notes}</p>}
+                        <p className="text-[10px] text-gray-400 mt-1">{item.created_at ? new Date(item.created_at).toLocaleString('ar-DZ') : ''}</p>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="font-black text-orange-600">{item.amount_dzd} د.ج</span>
+                        <span className={`text-xs font-black px-3 py-1 rounded-full ${
+                          item.status === 'approved' ? 'bg-green-100 text-green-700' :
+                          item.status === 'rejected' ? 'bg-red-100 text-red-700' :
+                          'bg-amber-100 text-amber-700'
+                        }`}>
+                          {item.status === 'approved' ? 'تمت التسوية ✅' : item.status === 'rejected' ? 'مرفوض' : 'قيد المراجعة'}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
         
@@ -1259,8 +1337,35 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
               driverCoords={myDriverCoords}
               rideStatus={activeRide.status}
               height="360px"
-              className="mb-6"
+              className="mb-4"
             />
+
+            {/* Manual GPS Push & Chat Actions (Zero automatic token-draining timers!) */}
+            <div className="flex flex-wrap gap-2.5 mb-6">
+              <button
+                type="button"
+                onClick={handleRefreshDriverGps}
+                className="flex-1 bg-orange-50 hover:bg-orange-100 text-orange-700 border border-orange-200 font-black py-3 px-4 rounded-2xl text-xs transition flex items-center justify-center gap-2 shadow-xs"
+              >
+                <Navigation size={15} /> تحديث وإرسال موقعي الحالي (GPS)
+              </button>
+              {['accepted', 'picking_up', 'in_transit'].includes(activeRide.status) && (
+                <button
+                  type="button"
+                  onClick={() => setIsChatOpen(true)}
+                  className="flex-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-black py-3 px-4 rounded-2xl text-xs transition flex items-center justify-center gap-2 shadow-xs"
+                >
+                  <MessageCircle size={15} /> محادثة المعتمر داخل التطبيق
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={fetchDriverData}
+                className="bg-gray-50 hover:bg-gray-100 text-gray-700 border border-gray-200 font-bold py-3 px-4 rounded-2xl text-xs transition flex items-center justify-center gap-1.5"
+              >
+                <RefreshCw size={14} /> تحديث الحالة
+              </button>
+            </div>
 
             {/* Payment Method Details (Strict paymentStatus check) */}
             <div className={`p-4 rounded-2xl flex items-center justify-between mb-6 ${(activeRide.paymentMethod === 'card' && activeRide.paymentStatus === 'paid') ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-amber-50 text-amber-800 border border-amber-200'}`}>
@@ -1643,6 +1748,34 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
                 </div>
               )}
             </div>
+
+            {/* Settlement Requests History */}
+            {settlementHistory.length > 0 && (
+              <div className="bg-white rounded-3xl p-6 md:p-8 shadow-sm border border-gray-100">
+                <h3 className="text-xl font-black text-gray-800 mb-4">طلبات التسوية المرسلة</h3>
+                <div className="space-y-3">
+                  {settlementHistory.map((item) => (
+                    <div key={item.id} className="bg-gray-50 p-4 rounded-2xl border border-gray-100 flex items-center justify-between flex-wrap gap-3">
+                      <div>
+                        <p className="font-black text-sm text-gray-800">حساب CCP/RIP: <span dir="ltr">{item.ccp_number}</span></p>
+                        {item.notes && <p className="text-xs text-gray-500 mt-0.5">{item.notes}</p>}
+                        <p className="text-[10px] text-gray-400 mt-1">{item.created_at ? new Date(item.created_at).toLocaleString('ar-DZ') : ''}</p>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="font-black text-orange-600">{item.amount_dzd} د.ج</span>
+                        <span className={`text-xs font-black px-3 py-1 rounded-full ${
+                          item.status === 'approved' ? 'bg-green-100 text-green-700' :
+                          item.status === 'rejected' ? 'bg-red-100 text-red-700' :
+                          'bg-amber-100 text-amber-700'
+                        }`}>
+                          {item.status === 'approved' ? 'تمت التسوية ✅' : item.status === 'rejected' ? 'مرفوض' : 'قيد المراجعة'}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1791,6 +1924,34 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
                 </form>
               </div>
             </div>
+
+            {/* Settlement Requests History */}
+            {settlementHistory.length > 0 && (
+              <div className="bg-white rounded-3xl p-6 md:p-8 shadow-sm border border-gray-100">
+                <h3 className="text-xl font-black text-gray-800 mb-4">طلبات التسوية المرسلة</h3>
+                <div className="space-y-3">
+                  {settlementHistory.map((item) => (
+                    <div key={item.id} className="bg-gray-50 p-4 rounded-2xl border border-gray-100 flex items-center justify-between flex-wrap gap-3">
+                      <div>
+                        <p className="font-black text-sm text-gray-800">حساب CCP/RIP: <span dir="ltr">{item.ccp_number}</span></p>
+                        {item.notes && <p className="text-xs text-gray-500 mt-0.5">{item.notes}</p>}
+                        <p className="text-[10px] text-gray-400 mt-1">{item.created_at ? new Date(item.created_at).toLocaleString('ar-DZ') : ''}</p>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="font-black text-orange-600">{item.amount_dzd} د.ج</span>
+                        <span className={`text-xs font-black px-3 py-1 rounded-full ${
+                          item.status === 'approved' ? 'bg-green-100 text-green-700' :
+                          item.status === 'rejected' ? 'bg-red-100 text-red-700' :
+                          'bg-amber-100 text-amber-700'
+                        }`}>
+                          {item.status === 'approved' ? 'تمت التسوية ✅' : item.status === 'rejected' ? 'مرفوض' : 'قيد المراجعة'}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
         
@@ -1953,6 +2114,17 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           </div>
         </div>
       )}
+
+      <RideChatModal
+        isOpen={isChatOpen}
+        onClose={() => setIsChatOpen(false)}
+        orderId={activeRide?.id}
+        currentUserId={driverProfile.userId || propUserId}
+        currentUserName={driverProfile.full_name || userName}
+        currentUserRole="driver"
+        otherUserId={activeRide?.customer_id}
+        otherUserName={activeRide?.customerName || 'المعتمر'}
+      />
 
     </div>
   );

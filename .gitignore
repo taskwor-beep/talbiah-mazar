@@ -32,3 +32,6 @@ android/.gradle/
 android/app/build/
 android/build/
 android/capacitor-cordova-android-plugins/build/
+android/keystore.properties
+*.jks
+*.keystore
