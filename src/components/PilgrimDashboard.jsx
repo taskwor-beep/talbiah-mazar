@@ -11,7 +11,7 @@ import { supabase } from '../lib/supabase';
 import Footer from './Footer';
 import RideMap from './RideMap';
 import { playNewOrderAlert, playSuccessChime, playCancelChime } from '../lib/sound';
-import { setOneSignalRole, requestNotificationPermission, sendPushNotification, showExternalNotification } from '../lib/onesignal';
+import { loginOneSignalUser, requestNotificationPermission, sendPushNotification, showExternalNotification } from '../lib/onesignal';
 import { DESTINATIONS_DB } from '../lib/destinations';
 import { getReliablePosition } from '../lib/geo';
 
@@ -61,6 +61,22 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
   });
   const [isVerifyingPayment, setIsVerifyingPayment] = useState(false);
   const isConfirmingPaymentRef = React.useRef(false);
+  const lastOrderStatusRef = React.useRef(null);
+
+  useEffect(() => {
+    try {
+      const draftPickup = sessionStorage.getItem('mazar_draft_pickup');
+      const draftDropoff = sessionStorage.getItem('mazar_draft_dropoff');
+      if (draftPickup) {
+        setPickup(draftPickup);
+        sessionStorage.removeItem('mazar_draft_pickup');
+      }
+      if (draftDropoff) {
+        setDropoff(draftDropoff);
+        sessionStorage.removeItem('mazar_draft_dropoff');
+      }
+    } catch (_) {}
+  }, []);
 
   useEffect(() => {
     if (initialUserName && initialUserName !== userName) {
@@ -71,85 +87,43 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
   useEffect(() => {
     const currentUserId = propUserId || userId || localStorage.getItem('userId');
-    setOneSignalRole('pilgrim', userName, currentUserId);
+    loginOneSignalUser(currentUserId, 'pilgrim', userName);
     requestNotificationPermission();
     fetchUserProfile();
-
-    // Sync session with Android Native Foreground Background Service
-    if (typeof window !== 'undefined' && window.NativeBridge) {
-      if (typeof window.NativeBridge.setUserSession === 'function') {
-        window.NativeBridge.setUserSession(
-          'pilgrim',
-          String(currentUserId || ''),
-          null,
-          import.meta.env.VITE_SUPABASE_URL,
-          import.meta.env.VITE_SUPABASE_ANON_KEY
-        );
-      }
-      if (typeof window.NativeBridge.startBackgroundService === 'function') {
-        window.NativeBridge.startBackgroundService();
-      }
-    }
 
     // Check if returning from Chargily checkout
     const urlParams = new URLSearchParams(window.location.search);
     const pStatus = urlParams.get('payment_status');
     const orderIdParam = urlParams.get('order_id') || localStorage.getItem('mazar_pending_chargily_order_id') || localStorage.getItem('mazar_active_order_id');
+    const storedCheckoutId = localStorage.getItem('mazar_chargily_checkout_id');
 
     if (pStatus === 'success' && orderIdParam) {
-      // 1. Immediately switch UI state to prevent seeing the payment options again
-      setCurrentOrderId(orderIdParam);
-      setRideStatus('active');
-      localStorage.setItem('mazar_active_order_id', orderIdParam);
-      localStorage.removeItem('mazar_pending_chargily_order_id');
-      localStorage.removeItem('mazar_chargily_checkout_id');
-      localStorage.removeItem('mazar_chargily_checkout_url');
-      setPendingPayment(null);
-      toast.success('تم الدفع بنجاح عبر Chargily! السائق في طريقه إليك 🚗💳', { duration: 7000 });
-
-      // 2. Update Supabase order and fetch confirmed order details directly
+      window.history.replaceState({}, document.title, window.location.pathname);
       (async () => {
-        try {
-          const { error: updErr } = await supabase.from('orders').update({
-            status: 'accepted',
-            payment_method: 'card',
-            payment_status: 'paid'
-          }).eq('id', orderIdParam);
-          if (updErr) console.warn('Order status update warning:', updErr);
-
-          // Direct fetch of the confirmed order
-          const { data: updatedOrder } = await supabase.from('orders')
-            .select('*, drivers(users(full_name, phone_number))')
+        if (storedCheckoutId) {
+          await verifyAndConfirmPayment(storedCheckoutId, orderIdParam, true);
+        } else {
+          // Verify directly from DB (updated by chargily-webhook)
+          const { data: orderRow } = await supabase
+            .from('orders')
+            .select('*, drivers(user_id, users(full_name, phone_number))')
             .eq('id', orderIdParam)
             .maybeSingle();
-
-          if (updatedOrder) {
-            setCurrentOrderId(updatedOrder.id);
-            setOfferedRide(updatedOrder);
-            setPickup(updatedOrder.pickup_address);
-            setDropoff(updatedOrder.dropoff_address);
+          if (orderRow?.payment_status === 'paid') {
+            setCurrentOrderId(orderRow.id);
+            setOfferedRide(orderRow);
             setRideStatus('active');
-
-            if (updatedOrder.driver_id) {
-              supabase.from('drivers').select('user_id').eq('id', updatedOrder.driver_id).maybeSingle().then(({ data: dUser }) => {
-                sendPushNotification({
-                  title: '🎉 تم دفع الرحلة إلكترونياً وقبولها!',
-                  message: `قام المعتمر ${userName || ''} بدفع قيمة الرحلة إلكترونياً (${updatedOrder.total_amount} د.ج). توجه لنقطة الانطلاق!`,
-                  targetDriverId: updatedOrder.driver_id,
-                  targetUserId: dUser?.user_id,
-                  targetRole: 'driver',
-                  targetUrl: '/'
-                }).catch(console.error);
-              });
-            }
+            lastOrderStatusRef.current = orderRow.status;
+            localStorage.setItem('mazar_active_order_id', orderRow.id);
+            localStorage.removeItem('mazar_pending_chargily_order_id');
+            setPendingPayment(null);
+            toast.success('تم تأكيد الدفع بنجاح عبر Chargily! السائق في طريقه إليك 🚗💳', { duration: 7000 });
+          } else {
+            toast('جاري التحقق من حالة الدفع من بوابة شارجيلي...', { icon: '⏳' });
           }
-        } catch (e) {
-          console.error('Error confirming payment redirect:', e);
-        } finally {
-          window.history.replaceState({}, document.title, window.location.pathname);
-          fetchData(orderIdParam);
-          fetchPastTrips();
         }
+        fetchData(orderIdParam);
+        fetchPastTrips();
       })();
     } else if (pStatus === 'failed') {
       toast.error('لم تكتمل عملية الدفع الإلكتروني. يمكنك المحاولة مجدداً أو اختيار الدفع نقداً.');
@@ -164,14 +138,18 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
   const fetchUserProfile = async () => {
     try {
-      const searchName = userName || initialUserName;
-      if (!searchName) return;
-      const { data: userData } = await supabase
-        .from('users')
-        .select('*')
-        .eq('full_name', searchName)
-        .limit(1)
-        .maybeSingle();
+      const targetUserId = propUserId || userId || localStorage.getItem('userId');
+      let userData = null;
+
+      if (targetUserId) {
+        const { data } = await supabase.from('users').select('*').eq('id', targetUserId).maybeSingle();
+        userData = data;
+      } else {
+        const searchName = userName || initialUserName;
+        if (!searchName) return;
+        const { data } = await supabase.from('users').select('*').eq('full_name', searchName).limit(1).maybeSingle();
+        userData = data;
+      }
 
       if (userData) {
         setUserId(userData.id);
@@ -276,8 +254,13 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
   const fetchPastTrips = async () => {
     setIsLoadingTrips(true);
     try {
-      const { data: userData } = await supabase.from('users').select('id').eq('full_name', userName).limit(1).maybeSingle();
-      if (!userData) {
+      const targetUserId = propUserId || userId || localStorage.getItem('userId');
+      let resolvedCustomerId = targetUserId;
+      if (!resolvedCustomerId && userName) {
+        const { data: userData } = await supabase.from('users').select('id').eq('full_name', userName).limit(1).maybeSingle();
+        resolvedCustomerId = userData?.id;
+      }
+      if (!resolvedCustomerId) {
         setIsLoadingTrips(false);
         return;
       }
@@ -299,7 +282,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
             )
           )
         `)
-        .eq('customer_id', userData.id)
+        .eq('customer_id', resolvedCustomerId)
         .order('created_at', { ascending: false });
 
       if (data && !error) {
@@ -312,78 +295,63 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     }
   };
 
-
-  const handleTestBackgroundNotification = async () => {
-    await requestNotificationPermission();
-    toast.success('تم جدولة إشعار تجريبي خلال 3 ثوانٍ! أغلق التطبيق أو اقفل الشاشة الآن 📲', { duration: 4000 });
-    setTimeout(() => {
-      sendPushNotification({
-        title: 'مزار - تجربة إشعار الخلفية 🔔',
-        message: 'التنبيهات تعمل بنجاح في الخلفية حتى بعد إغلاق التطبيق! 🚗✨',
-        targetRole: null,
-        targetUrl: '/'
-      });
-    }, 3000);
-  };
-
   const verifyAndConfirmPayment = async (checkoutId, orderId, isManual = false) => {
     if (!checkoutId || !orderId) return;
     if (isConfirmingPaymentRef.current) return;
 
     try {
       if (isManual) setIsVerifyingPayment(true);
-      const chargilyKey = import.meta.env.VITE_CHARGILY_SECRET_KEY || 'test_sk_jzpV4j750VHFLA2I31c7LORxXhX4uOaVIagtoA8W';
-      const isLive = chargilyKey?.startsWith('live_');
-      const checkUrl = isLive 
-        ? `https://pay.chargily.net/api/v2/checkouts/${checkoutId}` 
-        : `https://pay.chargily.net/test/api/v2/checkouts/${checkoutId}`;
 
-      const resp = await fetch(checkUrl, {
-        headers: { 'Authorization': `Bearer ${chargilyKey}` }
-      });
+      // 1. First check if webhook already marked order as paid in DB
+      const { data: dbOrder } = await supabase
+        .from('orders')
+        .select('*, drivers(user_id, users(full_name, phone_number))')
+        .eq('id', orderId)
+        .maybeSingle();
 
-      if (!resp.ok) {
-        if (isManual) toast.error('تعذر الاتصال ببوابة شارجيلي للتحقق من العملية.');
-        return;
+      let isPaid = dbOrder?.payment_status === 'paid';
+      let verifiedStatus = isPaid ? 'paid' : null;
+
+      // 2. Otherwise verify server-side via Edge Function (never expose Chargily secret in client)
+      if (!isPaid) {
+        const { data: verifyData, error: verifyErr } = await supabase.functions.invoke('chargily-checkout', {
+          body: { action: 'verify', checkoutId, orderId }
+        });
+
+        if (verifyErr) {
+          if (isManual) toast.error('تعذر الاتصال ببوابة شارجيلي للتحقق من العملية.');
+          return;
+        }
+        verifiedStatus = verifyData?.status;
+        isPaid = verifiedStatus === 'paid';
       }
 
-      const checkoutData = await resp.json();
-
-      if (checkoutData.status === 'paid') {
+      if (isPaid) {
         isConfirmingPaymentRef.current = true;
         toast.loading('تم التحقق من الدفع بنجاح! جاري تثبيت الحجز وتنبيه السائق...', { id: 'confirm-payment' });
 
-        // 1. Update Supabase order
-        const { error: updErr } = await supabase.from('orders').update({
-          status: 'accepted',
-          payment_method: 'card',
-          payment_status: 'paid'
-        }).eq('id', orderId);
-
-        if (updErr) console.warn('Supabase update warning:', updErr);
-
-        // 2. Clear pending payment storage & state
         localStorage.removeItem('mazar_chargily_checkout_id');
         localStorage.removeItem('mazar_chargily_checkout_url');
         localStorage.removeItem('mazar_pending_chargily_order_id');
         localStorage.setItem('mazar_active_order_id', orderId);
         setPendingPayment(null);
 
-        // 3. Fetch updated order
         const { data: updatedOrder } = await supabase.from('orders')
           .select('*, drivers(user_id, users(full_name, phone_number))')
           .eq('id', orderId)
           .maybeSingle();
 
-        // 4. Update UI
         if (updatedOrder) {
           setCurrentOrderId(updatedOrder.id);
           setOfferedRide(updatedOrder);
           setPickup(updatedOrder.pickup_address);
           setDropoff(updatedOrder.dropoff_address);
+          if (updatedOrder.dropoff_latitude && updatedOrder.dropoff_longitude) {
+            setDropoffCoords([updatedOrder.dropoff_latitude, updatedOrder.dropoff_longitude]);
+          }
           setRideStatus('active');
+          lastOrderStatusRef.current = updatedOrder.status;
 
-          // 5. Notify Driver
           if (updatedOrder.driver_id) {
             const driverUserId = updatedOrder.drivers?.user_id;
             sendPushNotification({
@@ -391,7 +359,6 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
               message: `قام المعتمر ${userName || ''} بدفع قيمة الرحلة إلكترونياً (${updatedOrder.total_amount} د.ج). توجه لنقطة الانطلاق!`,
               targetDriverId: updatedOrder.driver_id,
               targetUserId: driverUserId,
-              targetRole: 'driver',
               targetUrl: '/'
             }).catch(console.error);
           }
@@ -401,12 +368,12 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
         toast.success('تم تأكيد الدفع بنجاح عبر Chargily! السائق في طريقه إليك 🚗💳', { id: 'confirm-payment', duration: 7000 });
         fetchData(orderId);
         fetchPastTrips();
-      } else if (checkoutData.status === 'failed' || checkoutData.status === 'canceled' || checkoutData.status === 'expired') {
+      } else if (['failed', 'canceled', 'expired'].includes(verifiedStatus)) {
         localStorage.removeItem('mazar_chargily_checkout_id');
         localStorage.removeItem('mazar_chargily_checkout_url');
         localStorage.removeItem('mazar_pending_chargily_order_id');
         setPendingPayment(null);
-        toast.error(checkoutData.status === 'failed' ? 'فشلت عملية الدفع في شارجيلي. يمكنك المحاولة مجدداً أو الدفع نقداً.' : 'تم إلغاء عملية الدفع.');
+        toast.error(verifiedStatus === 'failed' ? 'فشلت عملية الدفع في شارجيلي. يمكنك المحاولة مجدداً أو الدفع نقداً.' : 'تم إلغاء عملية الدفع.');
       } else if (isManual) {
         toast('عملية الدفع لم تكتمل بعد على صفحة شارجيلي. يرجى إتمام الدفع أو المحاولة مجدداً.', { icon: '⏳' });
       }
@@ -416,30 +383,6 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     } finally {
       if (isManual) setIsVerifyingPayment(false);
       isConfirmingPaymentRef.current = false;
-    }
-  };
-
-  const findAndVerifyOrderPayment = async (orderId) => {
-    try {
-      const chargilyKey = import.meta.env.VITE_CHARGILY_SECRET_KEY || 'test_sk_jzpV4j750VHFLA2I31c7LORxXhX4uOaVIagtoA8W';
-      const isLive = chargilyKey?.startsWith('live_');
-      const listUrl = isLive ? 'https://pay.chargily.net/api/v2/checkouts' : 'https://pay.chargily.net/test/api/v2/checkouts';
-      const resp = await fetch(listUrl, { headers: { 'Authorization': `Bearer ${chargilyKey}` } });
-      if (!resp.ok) return;
-      const resJson = await resp.json();
-      const checkouts = resJson.data || [];
-      const matchingPaid = checkouts.find(ch => {
-        if (ch.status !== 'paid') return false;
-        if (Array.isArray(ch.metadata)) {
-          return ch.metadata.some(m => m.booking_id === orderId);
-        }
-        return ch.metadata?.booking_id === orderId;
-      });
-      if (matchingPaid) {
-        await verifyAndConfirmPayment(matchingPaid.id, orderId, false);
-      }
-    } catch (e) {
-      console.warn('Error checking recent checkouts:', e);
     }
   };
 
@@ -497,6 +440,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     if (data && !error) {
       const mappedPackages = data.map(pkg => ({
         id: pkg.id,
+        driver_id: pkg.driver_id,
         driverName: pkg.drivers?.users?.full_name || 'سائق مزار',
         title: pkg.title,
         totalPrice: pkg.price_dzd - (pkg.discount_dzd || 0),
@@ -537,19 +481,24 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     }
 
     if (!foundActiveOrder) {
-      const currentName = userName || initialUserName;
-      if (currentName) {
-        const { data: userData } = await supabase.from('users').select('id').eq('full_name', currentName).limit(1).maybeSingle();
-        if (userData) {
-          const { data: activeOrder } = await supabase.from('orders')
-            .select('*, drivers(users(full_name, phone_number))')
-            .eq('customer_id', userData.id)
-            .in('status', ['pending', 'pending_driver_approval', 'driver_offered', 'accepted', 'picking_up', 'in_transit'])
-            .order('created_at', { ascending: false })
-            .limit(1)
-            .maybeSingle();
-          if (activeOrder) foundActiveOrder = activeOrder;
+      const targetUserId = propUserId || userId || localStorage.getItem('userId');
+      let resolvedCustomerId = targetUserId;
+      if (!resolvedCustomerId) {
+        const currentName = userName || initialUserName;
+        if (currentName) {
+          const { data: userData } = await supabase.from('users').select('id').eq('full_name', currentName).limit(1).maybeSingle();
+          resolvedCustomerId = userData?.id;
         }
+      }
+      if (resolvedCustomerId) {
+        const { data: activeOrder } = await supabase.from('orders')
+          .select('*, drivers(users(full_name, phone_number))')
+          .eq('customer_id', resolvedCustomerId)
+          .in('status', ['pending', 'pending_driver_approval', 'driver_offered', 'accepted', 'picking_up', 'in_transit'])
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (activeOrder) foundActiveOrder = activeOrder;
       }
     }
 
@@ -561,9 +510,13 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       if (foundActiveOrder.pickup_latitude && foundActiveOrder.pickup_longitude) {
         setLocationCoords({ lat: foundActiveOrder.pickup_latitude, lng: foundActiveOrder.pickup_longitude });
       }
+      if (foundActiveOrder.dropoff_latitude && foundActiveOrder.dropoff_longitude) {
+        setDropoffCoords([foundActiveOrder.dropoff_latitude, foundActiveOrder.dropoff_longitude]);
+      }
       setCurrentOrderType(foundActiveOrder.driver_id ? 'direct' : 'search');
       setOfferedRide(foundActiveOrder);
-      
+      lastOrderStatusRef.current = foundActiveOrder.status;
+
       if (['accepted', 'picking_up', 'in_transit'].includes(foundActiveOrder.status) || foundActiveOrder.payment_status === 'paid') {
         setRideStatus('active');
       } else if (foundActiveOrder.status === 'driver_offered') {
@@ -572,8 +525,6 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
         const storedOid = localStorage.getItem('mazar_pending_chargily_order_id');
         if (storedCid && storedOid === foundActiveOrder.id) {
           verifyAndConfirmPayment(storedCid, foundActiveOrder.id, false);
-        } else if (foundActiveOrder.payment_method === 'card' && foundActiveOrder.payment_status === 'pending') {
-          findAndVerifyOrderPayment(foundActiveOrder.id);
         }
       } else {
         setRideStatus('requesting');
@@ -581,107 +532,166 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     }
   };
 
+  // Visibility-Aware Foreground-Only Sync (Zero Supabase Realtime!)
+  const syncActiveOrderAndDriver = React.useCallback(async () => {
+    if (!currentOrderId) return;
+
+    const { data } = await supabase
+      .from('orders')
+      .select('*, drivers(current_latitude, current_longitude, users(full_name, phone_number))')
+      .eq('id', currentOrderId)
+      .maybeSingle();
+
+    if (!data) return;
+
+    if (data.drivers?.current_latitude && data.drivers?.current_longitude) {
+      setDriverLiveCoords([data.drivers.current_latitude, data.drivers.current_longitude]);
+    }
+    if (data.dropoff_latitude && data.dropoff_longitude) {
+      setDropoffCoords([data.dropoff_latitude, data.dropoff_longitude]);
+    }
+
+    const prevStatus = lastOrderStatusRef.current;
+    const statusChanged = prevStatus !== data.status;
+    lastOrderStatusRef.current = data.status;
+
+    const driverName = data.drivers?.users?.full_name || 'الكابتن';
+
+    if (data.status === 'driver_offered') {
+      setRideStatus('driver_offered');
+      setOfferedRide(data);
+      if (statusChanged) {
+        playNewOrderAlert();
+        toast.success(`🚗 قدم ${driverName} عرض سعر جديد (${data.total_amount} د.ج)!`, { duration: 8000 });
+        showExternalNotification({
+          title: '🚗 وصلك عرض سعر جديد لمشوارك!',
+          message: `قدم الكابتن ${driverName} عرضاً بقيمة ${data.total_amount} د.ج لرحلتك. راجع العرض للموافقة.`,
+          url: '/'
+        });
+      }
+    } else if (data.status === 'accepted') {
+      setRideStatus('active');
+      setOfferedRide(data);
+      if (statusChanged) {
+        playSuccessChime();
+        toast.success(`🎉 تم قبول طلبك! ${driverName} في طريقه إليك`);
+        showExternalNotification({
+          title: 'تم قبول طلبك! السائق في طريقه إليك 🚗',
+          message: `الكابتن ${driverName} في طريقه إلى موقعك الآن.`,
+          url: '/'
+        });
+      }
+    } else if (data.status === 'picking_up') {
+      setRideStatus('active');
+      setOfferedRide(data);
+      if (statusChanged) {
+        playNewOrderAlert();
+        toast.success(`🚗 وصل السائق ${driverName} إلى موقعك وهو بانتظارك الآن!`, { duration: 8000 });
+        showExternalNotification({
+          title: '🚗 وصل السائق إلى موقعك!',
+          message: `الكابتن ${driverName} وصل إلى نقطة الانطلاق وبانتظارك الآن.`,
+          url: '/'
+        });
+      }
+    } else if (data.status === 'in_transit') {
+      setRideStatus('active');
+      setOfferedRide(data);
+      if (statusChanged) {
+        playSuccessChime();
+        toast.success('🚀 بدأت الرحلة الآن، نتمنى لكم رحلة سعيدة وآمنة!');
+        showExternalNotification({
+          title: '🚀 بدأت الرحلة نحو الوجهة',
+          message: `أنتم الآن في طريقكم إلى: ${data.dropoff_address}. نتمنى لكم رحلة آمنة!`,
+          url: '/'
+        });
+      }
+    } else if (data.status === 'pending' || data.status === 'pending_driver_approval') {
+      setRideStatus('requesting');
+      setOfferedRide(data);
+    } else if (data.status === 'cancelled') {
+      setRideStatus('idle');
+      setOfferedRide(null);
+      setCurrentOrderId(null);
+      setDriverLiveCoords(null);
+      lastOrderStatusRef.current = null;
+      localStorage.removeItem('mazar_active_order_id');
+      localStorage.removeItem('mazar_pending_chargily_order_id');
+      localStorage.removeItem('mazar_chargily_checkout_id');
+      localStorage.removeItem('mazar_chargily_checkout_url');
+      setPendingPayment(null);
+      if (statusChanged) {
+        playCancelChime();
+        toast.error('عذراً، اعتذر السائق عن تلبية هذا المشوار أو تم الإلغاء. يرجى طلب سائق آخر.');
+        showExternalNotification({
+          title: 'إلغاء الرحلة ⚠️',
+          message: 'تم إلغاء الرحلة، يرجى طلب سائق آخر متاح.',
+          url: '/'
+        });
+      }
+    } else if (data.status === 'delivered') {
+      setRideStatus('idle');
+      setOfferedRide(null);
+      setCurrentOrderId(null);
+      setDriverLiveCoords(null);
+      lastOrderStatusRef.current = null;
+      localStorage.removeItem('mazar_active_order_id');
+      localStorage.removeItem('mazar_pending_chargily_order_id');
+      localStorage.removeItem('mazar_chargily_checkout_id');
+      localStorage.removeItem('mazar_chargily_checkout_url');
+      setPendingPayment(null);
+      if (statusChanged) {
+        playSuccessChime();
+        toast.success('✨ وصلت إلى وجهتك بسلامة الله. تم إنهاء الرحلة بنجاح!');
+        showExternalNotification({
+          title: 'وصلت إلى وجهتك بسلامة الله ✨',
+          message: 'تم إنهاء الرحلة بنجاح. شكراً لاختيارك مزار! نتمنى لك عمرة مقبولة وزيارة مباركة.',
+          url: '/'
+        });
+        fetchPastTrips();
+      }
+    }
+  }, [currentOrderId]);
+
   useEffect(() => {
     if (!currentOrderId) return;
-    
-    // Listen for real-time updates on this specific order
-    const subscription = supabase
-      .channel(`order_${currentOrderId}`)
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'orders', filter: `id=eq.${currentOrderId}` },
-        async (payload) => {
-          const updatedOrder = payload.new;
-          // When order status changes, fetch full details to get driver name and phone
-          const { data } = await supabase.from('orders').select('*, drivers(users(full_name, phone_number))').eq('id', currentOrderId).limit(1).maybeSingle();
-          if (data) {
-            window.NativeBridge?.markOrderAlerted?.(currentOrderId + '_' + data.status);
-            const driverName = data.drivers?.users?.full_name || 'الكابتن';
-            if (data.status === 'driver_offered') {
-              playNewOrderAlert();
-              setRideStatus('driver_offered');
-              setOfferedRide(data);
-              toast.success(`🚗 قدم ${driverName} عرض سعر جديد (${data.total_amount} د.ج)!`, { duration: 8000 });
-              showExternalNotification({
-                title: '🚗 وصلك عرض سعر جديد لمشوارك!',
-                message: `قدم الكابتن ${driverName} عرضاً بقيمة ${data.total_amount} د.ج لرحلتك. راجع العرض للموافقة.`,
-                url: '/'
-              });
-            } else if (data.status === 'accepted') {
-              playSuccessChime();
-              toast.success(`🎉 تم قبول طلبك! ${driverName} في طريقه إليك`);
-              showExternalNotification({
-                title: 'تم قبول طلبك! السائق في طريقه إليك 🚗',
-                message: `الكابتن ${driverName} في طريقه إلى موقعك الآن.`,
-                url: '/'
-              });
-              setRideStatus('active');
-              setOfferedRide(data);
-            } else if (data.status === 'picking_up') {
-              playNewOrderAlert();
-              toast.success(`🚗 وصل السائق ${driverName} إلى موقعك وهو بانتظارك الآن!`, { duration: 8000 });
-              showExternalNotification({
-                title: '🚗 وصل السائق إلى موقعك!',
-                message: `الكابتن ${driverName} وصل إلى نقطة الانطلاق وبانتظارك الآن.`,
-                url: '/'
-              });
-              setRideStatus('active');
-              setOfferedRide(data);
-            } else if (data.status === 'in_transit') {
-              playSuccessChime();
-              toast.success('🚀 بدأت الرحلة الآن، نتمنى لكم رحلة سعيدة وآمنة!');
-              showExternalNotification({
-                title: '🚀 بدأت الرحلة نحو الوجهة',
-                message: `أنتم الآن في طريقكم إلى: ${data.dropoff_address}. نتمنى لكم رحلة آمنة!`,
-                url: '/'
-              });
-              setRideStatus('active');
-              setOfferedRide(data);
-            } else if (data.status === 'pending' || data.status === 'pending_driver_approval') {
-              setRideStatus('requesting');
-            } else if (data.status === 'cancelled') {
-              playCancelChime();
-              setRideStatus('idle');
-              setOfferedRide(null);
-              setCurrentOrderId(null);
-              localStorage.removeItem('mazar_active_order_id');
-              localStorage.removeItem('mazar_pending_chargily_order_id');
-              localStorage.removeItem('mazar_chargily_checkout_id');
-              localStorage.removeItem('mazar_chargily_checkout_url');
-              setPendingPayment(null);
-              toast.error('عذراً، اعتذر السائق عن تلبية هذا المشوار أو تم الإلغاء. يرجى طلب سائق آخر.');
-              showExternalNotification({
-                title: 'إلغاء الرحلة ⚠️',
-                message: 'تم إلغاء الرحلة، يرجى طلب سائق آخر متاح.',
-                url: '/'
-              });
-            } else if (data.status === 'delivered') {
-              playSuccessChime();
-              setRideStatus('idle');
-              setOfferedRide(null);
-              setCurrentOrderId(null);
-              localStorage.removeItem('mazar_active_order_id');
-              localStorage.removeItem('mazar_pending_chargily_order_id');
-              localStorage.removeItem('mazar_chargily_checkout_id');
-              localStorage.removeItem('mazar_chargily_checkout_url');
-              setPendingPayment(null);
-              toast.success('✨ وصلت إلى وجهتك بسلامة الله. تم إنهاء الرحلة بنجاح!');
-              showExternalNotification({
-                title: 'وصلت إلى وجهتك بسلامة الله ✨',
-                message: 'تم إنهاء الرحلة بنجاح. شكراً لاختيارك مزار! نتمنى لك عمرة مقبولة وزيارة مباركة.',
-                url: '/'
-              });
-              fetchPastTrips();
-            }
-          }
+
+    let timerId = null;
+
+    const startTimer = () => {
+      if (timerId) clearInterval(timerId);
+      if (document.visibilityState !== 'visible') return;
+      const intervalMs = rideStatus === 'active' ? 5000 : 8000;
+      timerId = setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          syncActiveOrderAndDriver();
         }
-      )
-      .subscribe();
+      }, intervalMs);
+    };
+
+    const handleResumeOrPush = () => {
+      if (document.visibilityState === 'visible') {
+        syncActiveOrderAndDriver();
+        startTimer();
+      } else if (timerId) {
+        clearInterval(timerId);
+        timerId = null;
+      }
+    };
+
+    syncActiveOrderAndDriver();
+    startTimer();
+
+    document.addEventListener('visibilitychange', handleResumeOrPush);
+    window.addEventListener('focus', handleResumeOrPush);
+    window.addEventListener('mazar:push-received', syncActiveOrderAndDriver);
 
     return () => {
-      supabase.removeChannel(subscription);
+      if (timerId) clearInterval(timerId);
+      document.removeEventListener('visibilitychange', handleResumeOrPush);
+      window.removeEventListener('focus', handleResumeOrPush);
+      window.removeEventListener('mazar:push-received', syncActiveOrderAndDriver);
     };
-  }, [currentOrderId]);
+  }, [currentOrderId, rideStatus, syncActiveOrderAndDriver]);
 
   const handleRequestRide = async (type = 'search', predefinedData = null) => {
     let finalPickup = pickup;
@@ -712,24 +722,27 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       }
     }
 
-    // Get real user ID or fallback
-    let customerId = null;
-    if (userName) {
+    // Get authenticated user ID strictly
+    let customerId = propUserId || userId || localStorage.getItem('userId');
+    if (!customerId && userName) {
       const { data: userData } = await supabase.from('users').select('id').eq('full_name', userName).limit(1).maybeSingle();
       if (userData) customerId = userData.id;
     }
     if (!customerId) {
-      const { data: anyUser } = await supabase.from('users').select('id').limit(1).maybeSingle();
-      customerId = anyUser?.id;
+      toast.dismiss('order-create');
+      setRideStatus('idle');
+      return toast.error('يرجى تسجيل الدخول أولاً لطلب مشوار');
     }
+
+    const initialStatus = targetDriverId ? 'pending_driver_approval' : 'pending';
 
     // إنشاء الطلب في قاعدة البيانات أولاً دون تأخير
     const { data, error } = await supabase.from('orders').insert([{
       customer_id: customerId,
-      driver_id: targetDriverId,
+      driver_id: targetDriverId || null,
       pickup_address: finalPickup,
       dropoff_address: finalDropoff,
-      status: targetDriverId ? 'pending_driver_approval' : 'pending',
+      status: initialStatus,
       total_amount: price || 0,
       pickup_latitude: orderCoords?.lat || null,
       pickup_longitude: orderCoords?.lng || null,
@@ -747,20 +760,25 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     
     if (data && data.length > 0) {
       const newOrderId = data[0].id;
+      setSelectedPackage(null);
       setCurrentOrderId(newOrderId);
-      toast.success('تم إنشاء طلبك! نحن بانتظار عروض السائقين.');
-      
-      // التموقع فقط بعد إنشاء الطلب بنجاح لتحديد مكان العميل للسائقين
-      getReliablePosition().then(async (freshPos) => {
-        if (freshPos) {
-          const freshCoords = { lat: freshPos.lat, lng: freshPos.lng };
-          setLocationCoords(freshCoords);
-          await supabase.from('orders').update({
-            pickup_latitude: freshPos.lat,
-            pickup_longitude: freshPos.lng
-          }).eq('id', newOrderId);
-        }
-      }).catch(err => console.log('Location detection skipped:', err));
+      lastOrderStatusRef.current = initialStatus;
+      localStorage.setItem('mazar_active_order_id', newOrderId);
+      toast.success('تم إنشاء طلبك! نحن بانتظار رد السائقين.');
+
+      // التموقع فقط إذا لم تكن الإحداثيات محددة وكان الانطلاق "موقعي الحالي"
+      if (!orderCoords && finalPickup === 'موقعي الحالي') {
+        getReliablePosition().then(async (freshPos) => {
+          if (freshPos) {
+            const freshCoords = { lat: freshPos.lat, lng: freshPos.lng };
+            setLocationCoords(freshCoords);
+            await supabase.from('orders').update({
+              pickup_latitude: freshPos.lat,
+              pickup_longitude: freshPos.lng
+            }).eq('id', newOrderId);
+          }
+        }).catch(err => console.log('Location detection skipped:', err));
+      }
 
       // Trigger WhatsApp Admin Notification in background
       supabase.functions.invoke('whatsapp-notify', {
@@ -771,41 +789,44 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
         }
       }).catch(err => console.error('Failed to trigger whatsapp notify:', err));
 
-      // Trigger OneSignal Push Notification in background
+      // Trigger OneSignal Push Notification via send-push Edge Function
       if (targetDriverId) {
-        // Dedicated request to a specific driver only
         supabase.from('drivers').select('user_id').eq('id', targetDriverId).maybeSingle().then(({ data: dUser }) => {
           sendPushNotification({
             title: '⭐ طلب مشوار مخصص موجه إليك مباشرة!',
             message: `طلب المعتمر ${userName || 'معتمر'} عرضك: من ${finalPickup} إلى ${finalDropoff} (${price || 0} د.ج)`,
             targetDriverId: targetDriverId,
             targetUserId: dUser?.user_id,
-            targetUrl: '/'
+            targetUrl: '/',
+            data: { orderId: newOrderId, type: 'direct_order' }
           }).catch(console.error);
         });
       } else {
-        // General broadcast to ALL available drivers
         sendPushNotification({
           title: '🚗 طلب توصيل جديد متاح!',
           message: `المعتمر ${userName || 'معتمر'} يطلب مشواراً: من ${finalPickup} إلى ${finalDropoff}`,
           targetRole: 'driver',
-          targetUrl: '/'
+          targetUrl: '/',
+          data: { orderId: newOrderId, type: 'new_order' }
         }).catch(err => console.error('Failed to trigger OneSignal push:', err));
       }
+
+      sendPushNotification({
+        title: '📋 طلب رحلة جديد في المنصة',
+        message: `طلب من ${userName || 'معتمر'}: من ${finalPickup} إلى ${finalDropoff}`,
+        targetRole: 'admin',
+        targetUrl: '/',
+        data: { orderId: newOrderId, type: 'admin_new_order' }
+      }).catch(() => {});
 
       fetchPastTrips();
     }
   };
 
   const acceptOffer = async () => {
+    if (!currentOrderId || !offeredRide?.total_amount) return;
     toast.loading('جاري تجهيز الدفع عبر Chargily...', { id: 'payment' });
     try {
-      const chargilyKey = import.meta.env.VITE_CHARGILY_SECRET_KEY || 'test_sk_jzpV4j750VHFLA2I31c7LORxXhX4uOaVIagtoA8W';
-      const isLive = chargilyKey?.startsWith('live_');
-      const directChargilyUrl = isLive 
-        ? 'https://pay.chargily.net/api/v2/checkouts' 
-        : 'https://pay.chargily.net/test/api/v2/checkouts';
-
       const frontendBase = (import.meta.env.VITE_FRONTEND_BASE_URL || 'https://taskiin.vercel.app').replace(/\/+$/, '');
       const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
       const redirectBase = isLocalhost ? frontendBase : window.location.origin;
@@ -813,90 +834,48 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       const successRedirectUrl = `${redirectBase}/?payment_status=success&order_id=${currentOrderId}`;
       const failureRedirectUrl = `${redirectBase}/?payment_status=failed&order_id=${currentOrderId}`;
 
-      let checkoutUrl = null;
-      let checkoutId = null;
-
-      // 1. محاولة استدعاء دالة Supabase Edge Function أولاً
-      try {
-        const { data, error } = await supabase.functions.invoke('chargily-checkout', {
-          body: {
-            bookingId: currentOrderId,
-            amount: offeredRide.total_amount,
-            successUrl: successRedirectUrl,
-            failureUrl: failureRedirectUrl,
-            webhookEndpoint: `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/chargily-webhook`,
-            customerName: userName,
-            chargilySecretKey: chargilyKey
-          }
-        });
-        if (!error && data?.checkout_url) {
-          checkoutUrl = data.checkout_url;
-          checkoutId = data.id;
+      const { data, error } = await supabase.functions.invoke('chargily-checkout', {
+        body: {
+          bookingId: currentOrderId,
+          amount: offeredRide.total_amount,
+          successUrl: successRedirectUrl,
+          failureUrl: failureRedirectUrl,
+          webhookEndpoint: `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/chargily-webhook`,
+          customerName: userName,
+          customerEmail: userEmail,
+          customerPhone: userPhone
         }
-      } catch (edgeErr) {
-        console.warn('Edge function invoke error, falling back to direct Chargily API:', edgeErr);
+      });
+
+      if (error || !data?.checkout_url) {
+        throw new Error(error?.message || data?.error || 'تعذر إنشاء جلسة الدفع عبر Chargily');
       }
 
-      // 2. البديل المباشر المضمون عبر Chargily API
-      if (!checkoutUrl) {
-        const resp = await fetch(directChargilyUrl, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${chargilyKey}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            amount: Math.round(Number(offeredRide.total_amount)),
-            currency: 'dzd',
-            success_url: successRedirectUrl,
-            failure_url: failureRedirectUrl,
-            metadata: [
-              { booking_id: currentOrderId }
-            ]
-          })
-        });
+      const checkoutUrl = data.checkout_url;
+      const checkoutId = data.id;
 
-        if (!resp.ok) {
-          const errText = await resp.text();
-          throw new Error(`Chargily API: ${resp.status} - ${errText}`);
-        }
+      localStorage.setItem('mazar_active_order_id', currentOrderId);
+      localStorage.setItem('mazar_pending_chargily_order_id', currentOrderId);
+      localStorage.setItem('mazar_chargily_checkout_id', checkoutId);
+      localStorage.setItem('mazar_chargily_checkout_url', checkoutUrl);
 
-        const resData = await resp.json();
-        checkoutUrl = resData.checkout_url;
-        checkoutId = resData.id;
-      }
+      setPendingPayment({
+        checkoutId,
+        checkoutUrl,
+        orderId: currentOrderId,
+        amount: offeredRide.total_amount
+      });
 
-      if (checkoutUrl && checkoutId) {
-        localStorage.setItem('mazar_active_order_id', currentOrderId);
-        localStorage.setItem('mazar_pending_chargily_order_id', currentOrderId);
-        localStorage.setItem('mazar_chargily_checkout_id', checkoutId);
-        localStorage.setItem('mazar_chargily_checkout_url', checkoutUrl);
+      toast.dismiss('payment');
+      toast.success('تم فتح صفحة الدفع عبر شارجيلي... أكمل الدفع وسيتم تأكيد حجزك تلقائياً!', { duration: 6000 });
 
-        setPendingPayment({
-          checkoutId,
-          checkoutUrl,
-          orderId: currentOrderId,
-          amount: offeredRide.total_amount
-        });
-
-        await supabase.from('orders').update({
-          payment_method: 'card',
-          payment_status: 'pending'
-        }).eq('id', currentOrderId);
-
-        toast.dismiss('payment');
-        toast.success('تم فتح صفحة الدفع عبر شارجيلي... أكمل الدفع وسيتم تأكيد حجزك تلقائياً!', { duration: 6000 });
-
-        if (window.NativeBridge && typeof window.NativeBridge.openBrowser === 'function') {
-          window.NativeBridge.openBrowser(checkoutUrl);
-        } else {
-          const win = window.open(checkoutUrl, '_blank');
-          if (!win) {
-            window.location.href = checkoutUrl;
-          }
-        }
+      if (window.NativeBridge && typeof window.NativeBridge.openBrowser === 'function') {
+        window.NativeBridge.openBrowser(checkoutUrl);
       } else {
-        throw new Error('لم يتم استلام رابط الدفع من بوابة Chargily');
+        const win = window.open(checkoutUrl, '_blank');
+        if (!win) {
+          window.location.href = checkoutUrl;
+        }
       }
     } catch (err) {
       console.error('Payment error:', err);
@@ -905,6 +884,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
   };
 
   const acceptOfferCash = async () => {
+    if (!currentOrderId) return;
     toast.loading('جاري تأكيد حجز المشوار نقداً...', { id: 'cash-payment' });
     try {
       const { error } = await supabase.from('orders').update({
@@ -915,24 +895,23 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
       if (error) throw error;
       localStorage.setItem('mazar_active_order_id', currentOrderId);
+      lastOrderStatusRef.current = 'accepted';
       setRideStatus('active');
       if (offeredRide) {
-        setOfferedRide(prev => ({ ...prev, status: 'accepted', payment_method: 'cash' }));
-        // Notify the driver that the pilgrim accepted their offer
+        setOfferedRide(prev => ({ ...prev, status: 'accepted', payment_method: 'cash', payment_status: 'pending' }));
         if (offeredRide.driver_id) {
           supabase.from('drivers').select('user_id').eq('id', offeredRide.driver_id).maybeSingle().then(({ data: dUser }) => {
             sendPushNotification({
               title: '🎉 وافق المعتمر على عرضك!',
-              message: `وافق المعتمر ${userName || ''} على مشوارك بقيمة ${offeredRide.total_amount} د.ج (نقداً عند الوصول). توجه لنقطة الانطلاق!`,
+              message: `وافق المعتمر ${userName || ''} على مشوارك بقيمة ${offeredRide.total_amount} د.ج (نقداً عند السائق). توجه لنقطة الانطلاق!`,
               targetDriverId: offeredRide.driver_id,
               targetUserId: dUser?.user_id,
-              targetRole: 'driver',
               targetUrl: '/'
             }).catch(console.error);
           });
         }
       }
-      toast.success('تم تأكيد المشوار بنجاح! سيتم الدفع نقداً عند الوصول للسائق.', { id: 'cash-payment' });
+      toast.success('تم تأكيد المشوار بنجاح! سيتم الدفع نقداً عند السائق.', { id: 'cash-payment' });
     } catch (err) {
       toast.error('حدث خطأ: ' + err.message, { id: 'cash-payment' });
     }
@@ -953,12 +932,12 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
           message: 'اعتذر المعتمر عن قبول عرض السعر المقترح، يمكنك تقديم عرض آخر إذا رغبت.',
           targetDriverId: rejectedDriverId,
           targetUserId: dUser?.user_id,
-          targetRole: 'driver',
           targetUrl: '/'
         }).catch(console.error);
       });
     }
 
+    lastOrderStatusRef.current = 'pending';
     setRideStatus('requesting');
     setOfferedRide(null);
     toast.error('تم رفض العرض، ننتظر عرضاً من سائق آخر...');
@@ -966,8 +945,17 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
   const cancelRequest = async () => {
     if (!currentOrderId) return;
+    if (offeredRide?.status === 'in_transit') {
+      return toast.error('لا يمكن إلغاء الرحلة بعد انطلاقها. يرجى التواصل مع السائق أو الدعم.');
+    }
+    if (offeredRide?.payment_status === 'paid') {
+      return toast.error('تم دفع هذه الرحلة إلكترونياً. للإلغاء والاسترداد يرجى التواصل مع الدعم.');
+    }
+    if (['accepted', 'picking_up'].includes(offeredRide?.status)) {
+      if (!window.confirm('السائق في طريقه إليك حالياً. هل أنت متأكد من إلغاء الطلب؟')) return;
+    }
+
     const targetDriverId = offeredRide?.driver_id;
-    // Set to cancelled so drivers know it's no longer available
     const { error } = await supabase.from('orders').update({ status: 'cancelled' }).eq('id', currentOrderId);
     if (error) {
       toast.error('خطأ: ' + error.message);
@@ -981,17 +969,21 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
           message: `قام المعتمر ${userName || ''} بإلغاء طلب المشوار. يمكنك استقبال طلبات أخرى.`,
           targetDriverId: targetDriverId,
           targetUserId: dUser?.user_id,
-          targetRole: 'driver',
           targetUrl: '/'
         }).catch(console.error);
       });
     }
 
+    lastOrderStatusRef.current = null;
     setRideStatus('idle');
     setOfferedRide(null);
     setCurrentOrderId(null);
+    setDriverLiveCoords(null);
+    setPendingPayment(null);
     localStorage.removeItem('mazar_active_order_id');
     localStorage.removeItem('mazar_pending_chargily_order_id');
+    localStorage.removeItem('mazar_chargily_checkout_id');
+    localStorage.removeItem('mazar_chargily_checkout_url');
     toast.success('تم إلغاء الطلب بنجاح.');
   };
 
@@ -1010,50 +1002,6 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       toast.error('حدث خطأ أثناء تحديد الموقع', { id: 'loc' });
     }
   };
-
-
-  // Track driver live GPS when ride is active
-  useEffect(() => {
-    if (!offeredRide?.driver_id || rideStatus !== 'active') {
-      setDriverLiveCoords(null);
-      return;
-    }
-
-    const fetchDriverCoords = async () => {
-      const { data } = await supabase
-        .from('drivers')
-        .select('current_latitude, current_longitude')
-        .eq('id', offeredRide.driver_id)
-        .maybeSingle();
-
-      if (data?.current_latitude && data?.current_longitude) {
-        setDriverLiveCoords([data.current_latitude, data.current_longitude]);
-      }
-    };
-    fetchDriverCoords();
-
-    const channel = supabase
-      .channel(`driver-gps-${offeredRide.driver_id}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'UPDATE',
-          schema: 'public',
-          table: 'drivers',
-          filter: `id=eq.${offeredRide.driver_id}`
-        },
-        (payload) => {
-          if (payload.new?.current_latitude && payload.new?.current_longitude) {
-            setDriverLiveCoords([payload.new.current_latitude, payload.new.current_longitude]);
-          }
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [offeredRide?.driver_id, rideStatus]);
 
   return (
     <div className="flex min-h-screen bg-gray-50 font-sans text-gray-900" dir="rtl">
@@ -1158,9 +1106,6 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
         <div className="flex justify-between items-center mb-8 bg-white p-4 rounded-3xl shadow-sm border border-gray-100 md:hidden">
            <span className="text-xl font-black text-transparent bg-clip-text bg-gradient-to-r from-red-700 to-orange-600 cursor-pointer" onClick={onGoHome}>مزار</span>
            <div className="flex items-center gap-2">
-              <button onClick={handleTestBackgroundNotification} className="bg-red-50 text-red-600 p-2 rounded-xl border border-red-100 flex items-center gap-1 text-xs font-bold" title="تجربة إشعار الخلفية">
-                <Bell size={16} /> فحص التنبيه
-              </button>
               <button onClick={onLogout} className="text-red-500"><LogOut size={20} /></button>
             </div>
         </div>
@@ -1177,9 +1122,6 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
               أهلاً بك يا {userName || 'معتمرنا الكريم'} في رحاب مزار
             </p>
           </div>
-          <button onClick={handleTestBackgroundNotification} className="flex items-center gap-2 bg-gradient-to-r from-red-500 to-orange-500 text-white px-4 py-2.5 rounded-2xl text-sm font-bold shadow-sm hover:shadow-md hover:scale-105 transition-all">
-            <Bell size={18} /> تجربة إشعار الخلفية (3 ثوانٍ)
-          </button>
         </div>
 
         {activeTab === 'book' && (
@@ -1345,9 +1287,14 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                   <p className="font-black text-xl animate-pulse text-center mb-6">
                     {currentOrderType !== 'search' ? 'جاري الاتصال بالسائق...' : 'جاري البحث عن أفضل سائق لك...'}
                   </p>
-                  <button onClick={cancelRequest} className="px-8 py-3 bg-red-50 text-red-500 border border-red-100 font-bold rounded-xl hover:bg-red-100 transition shadow-sm">
-                    إلغاء الطلب
-                  </button>
+                  <div className="flex gap-3">
+                    <button onClick={syncActiveOrderAndDriver} className="px-6 py-3 bg-orange-50 text-orange-600 border border-orange-200 font-bold rounded-xl hover:bg-orange-100 transition shadow-sm flex items-center gap-2">
+                      <RefreshCw size={16} /> تحديث الحالة
+                    </button>
+                    <button onClick={cancelRequest} className="px-8 py-3 bg-red-50 text-red-500 border border-red-100 font-bold rounded-xl hover:bg-red-100 transition shadow-sm">
+                      إلغاء الطلب
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -1432,15 +1379,24 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
               {rideStatus === 'active' && (
                 <div className="bg-orange-50 p-8 rounded-3xl border border-orange-200 ring-4 ring-orange-50 relative overflow-hidden">
                   <div className="absolute top-0 right-0 w-full h-2 bg-gradient-to-r from-orange-400 to-red-500"></div>
-                  <h3 className="font-black text-xl mb-4 text-gray-800 flex items-center gap-2">
-                    <span className="w-3 h-3 rounded-full bg-green-500 animate-pulse"></span>
-                    {offeredRide?.status === 'picking_up' ? 'الكابتن وصل إلى موقعك وهو بانتظارك 🚗' :
-                     offeredRide?.status === 'in_transit' ? 'الرحلة جارية نحو وجهتك 🚀' :
-                     'السائق قبل طلبك وفي طريقه إليك'}
-                  </h3>
+                  <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
+                    <h3 className="font-black text-xl text-gray-800 flex items-center gap-2">
+                      <span className="w-3 h-3 rounded-full bg-green-500 animate-pulse"></span>
+                      {offeredRide?.status === 'picking_up' ? 'الكابتن وصل إلى موقعك وهو بانتظارك 🚗' :
+                       offeredRide?.status === 'in_transit' ? 'الرحلة جارية نحو وجهتك 🚀' :
+                       'السائق قبل طلبك وفي طريقه إليك'}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={syncActiveOrderAndDriver}
+                      className="bg-white hover:bg-orange-100 text-orange-600 border border-orange-200 px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 transition shadow-xs"
+                    >
+                      <RefreshCw size={14} /> تحديث الموقع
+                    </button>
+                  </div>
 
-                  {/* Payment Status Alert Banner */}
-                  {(offeredRide?.payment_method === 'card' || offeredRide?.payment_status === 'paid') ? (
+                  {/* Payment Status Alert Banner (Strict payment_status check) */}
+                  {offeredRide?.payment_status === 'paid' ? (
                     <div className="bg-emerald-50 border-2 border-emerald-300 rounded-2xl p-4 mb-6 shadow-sm flex items-center justify-between gap-4">
                       <div className="flex items-center gap-3">
                         <div className="w-10 h-10 bg-emerald-500 text-white rounded-xl flex items-center justify-center shadow-md shrink-0">
@@ -1455,20 +1411,39 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                         مدفوع بالكامل
                       </span>
                     </div>
+                  ) : pendingPayment && pendingPayment.orderId === currentOrderId ? (
+                    <div className="bg-amber-50 border-2 border-orange-300 rounded-2xl p-4 mb-6 shadow-sm space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <p className="font-black text-gray-900 text-sm">جاري إتمام الدفع عبر شارجيلي (Chargily) 💳</p>
+                        <button
+                          onClick={() => verifyAndConfirmPayment(pendingPayment.checkoutId, pendingPayment.orderId, true)}
+                          disabled={isVerifyingPayment}
+                          className="bg-orange-500 text-white text-xs font-black px-3 py-1.5 rounded-xl flex items-center gap-1"
+                        >
+                          <RefreshCw size={13} className={isVerifyingPayment ? 'animate-spin' : ''} /> تحقق الآن
+                        </button>
+                      </div>
+                    </div>
                   ) : (
-                    <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 mb-6 shadow-sm flex items-center justify-between gap-4">
+                    <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 mb-6 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                       <div className="flex items-center gap-3">
                         <div className="w-10 h-10 bg-amber-500 text-white rounded-xl flex items-center justify-center shadow-md shrink-0">
                           <Wallet size={22} />
                         </div>
                         <div>
-                          <p className="font-black text-amber-900 text-base">طريقة الدفع: نقداً عند الوصول 💵</p>
-                          <p className="text-amber-700 text-xs font-bold mt-0.5">يرجى تسليم المبلغ ({offeredRide?.total_amount} د.ج) نقداً للسائق عند وصولك إلى الوجهة.</p>
+                          <p className="font-black text-amber-900 text-base">طريقة الدفع: نقداً عند السائق 💵</p>
+                          <p className="text-amber-700 text-xs font-bold mt-0.5">يرجى تسليم المبلغ ({offeredRide?.total_amount} د.ج) نقداً للسائق أو الدفع بالبطاقة الآن.</p>
                         </div>
                       </div>
-                      <span className="bg-amber-600 text-white text-xs font-black px-3 py-1.5 rounded-full shrink-0 shadow-sm">
-                        دفع كاش
-                      </span>
+                      {Number(offeredRide?.total_amount) >= 100 && (
+                        <button
+                          type="button"
+                          onClick={acceptOffer}
+                          className="bg-gradient-to-r from-red-600 to-orange-500 text-white text-xs font-black px-4 py-2.5 rounded-xl shrink-0 shadow-sm hover:shadow transition flex items-center gap-1.5"
+                        >
+                          <CreditCard size={14} /> أو ادفع بشارجيلي
+                        </button>
+                      )}
                     </div>
                   )}
 
@@ -1479,6 +1454,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                     pickupCoords={locationCoords ? [locationCoords.lat, locationCoords.lng] : null}
                     dropoffCoords={dropoffCoords}
                     driverCoords={driverLiveCoords}
+                    rideStatus={offeredRide?.status}
                     height="360px"
                     className="mb-6"
                   />
@@ -1491,7 +1467,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                       <h3 className="font-black text-2xl text-gray-800 mb-1">السائق {offeredRide?.drivers?.users?.full_name || 'سائق مزار'}</h3>
                       <div className="text-sm font-bold text-gray-500 flex items-center justify-center sm:justify-start gap-2 mt-1">
                         <Wallet size={16} className="text-orange-500" />
-                        <span>{(offeredRide?.payment_method === 'card' || offeredRide?.payment_status === 'paid') ? 'الدفع: إلكتروني مكتمل ومؤكد' : 'الدفع: نقداً عند الوصول'}</span>
+                        <span>{offeredRide?.payment_status === 'paid' ? 'الدفع: إلكتروني مكتمل ومؤكد' : 'الدفع: نقداً عند السائق'}</span>
                       </div>
                     </div>
                     <div className="text-2xl font-black text-orange-600">
@@ -2263,15 +2239,18 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
               <div className="space-y-3">
                 <div className="flex items-center justify-between p-4 bg-gray-50 rounded-2xl border border-gray-100">
                   <div>
-                    <span className="font-bold text-sm text-gray-800 block">إشعارات المتصفح الفورية (Push)</span>
-                    <span className="text-xs text-gray-500">تلقي عروض السائقين وتأكيد الحجوزات فوراً</span>
+                    <span className="font-bold text-sm text-gray-800 block">إشعارات الهاتف الفورية (Push)</span>
+                    <span className="text-xs text-gray-500">تلقي عروض السائقين ووصول الكابتن فوراً في الخلفية</span>
                   </div>
                   <button 
                     type="button"
-                    onClick={handleTestBackgroundNotification}
+                    onClick={async () => {
+                      const ok = await requestNotificationPermission();
+                      toast.success(ok ? 'الإشعارات الفورية مفعلة وجاهزة! 🔔' : 'يرجى السماح بالإشعارات من إعدادات الهاتف');
+                    }}
                     className="bg-orange-50 hover:bg-orange-100 text-orange-600 font-bold px-4 py-2 rounded-xl text-xs transition border border-orange-200"
                   >
-                    فحص الإشعارات
+                    تفعيل الإشعارات
                   </button>
                 </div>
 

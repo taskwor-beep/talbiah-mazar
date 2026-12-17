@@ -8,7 +8,7 @@
 من خلال سطر الأوامر (Terminal / CLI) في المجلد الرئيسي للمشروع، نفذ الأوامر التالية لنشر الدوال:
 
 ```bash
-# 1. دالة إنشاء جلسة الدفع (Chargily Checkout)
+# 1. دالة إنشاء وتأكيد جلسة الدفع (Chargily Checkout)
 supabase functions deploy chargily-checkout --no-verify-jwt
 
 # 2. دالة استقبال وتأكيد الدفع المشفر (Chargily Webhook)
@@ -16,6 +16,9 @@ supabase functions deploy chargily-webhook --no-verify-jwt
 
 # 3. دالة إشعارات واتساب الفورية (WhatsApp CallMeBot)
 supabase functions deploy whatsapp-notify --no-verify-jwt
+
+# 4. دالة الإشعارات الفورية وتسجيل الأجهزة (OneSignal + FCM Server-Side Bridge)
+supabase functions deploy send-push --no-verify-jwt
 ```
 
 ---
@@ -24,7 +27,9 @@ supabase functions deploy whatsapp-notify --no-verify-jwt
 قم بتعيين المتغيرات السرية على Supabase عبر الأمر التالي (أو من خلال لوحة تحكم Supabase > Project Settings > Edge Functions > Secrets):
 
 ```bash
-supabase secrets set CHARGILY_SECRET_KEY="test_sk_uO50mXQkSCDsF35MGSzCuD0PJOlRhBhfsrQgFsCk"
+supabase secrets set CHARGILY_SECRET_KEY="YOUR_CHARGILY_SECRET_KEY"
+supabase secrets set ONESIGNAL_APP_ID="a6871e60-16a7-424e-a111-f6a2ee2a5f78"
+supabase secrets set ONESIGNAL_REST_API_KEY="YOUR_ONESIGNAL_REST_API_KEY"
 supabase secrets set SUPABASE_URL="https://YOUR_PROJECT_ID.supabase.co"
 supabase secrets set SUPABASE_SERVICE_ROLE_KEY="YOUR_SERVICE_ROLE_KEY"
 ```

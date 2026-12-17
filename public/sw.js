@@ -1,6 +1,6 @@
 importScripts("https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.sw.js");
 
-const CACHE_NAME = 'mazar-v3';
+const CACHE_NAME = 'mazar-v4';
 const STATIC_ASSETS = [
   '/manifest.json',
   '/icon.svg'
@@ -35,18 +35,25 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
 
-  // 1. Navigation requests (HTML pages): NETWORK FIRST
-  // Always fetch the freshest index.html so script hashes are always up to date
+  // Never intercept APK downloads
+  if (url.pathname.startsWith('/downloads/')) return;
+
+  // 1. Navigation requests (SPA HTML pages): NETWORK FIRST with safe fallback to index.html
   if (event.request.mode === 'navigate' || event.request.destination === 'document') {
     event.respondWith(
       fetch(event.request)
         .then((response) => {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+          if (response && response.ok) {
+            const clone = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
+          }
           return response;
         })
-        .catch(() => {
-          return caches.match(event.request).then((res) => res || caches.match('/'));
+        .catch(async () => {
+          const cached = await caches.match(event.request);
+          if (cached) return cached;
+          const indexFallback = (await caches.match('/index.html')) || (await caches.match('/'));
+          return indexFallback || new Response('Offline', { status: 503, statusText: 'Offline' });
         })
     );
     return;
@@ -55,7 +62,7 @@ self.addEventListener('fetch', (event) => {
   // 2. Static Assets: Cache first with Network fallback
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {
-      return cachedResponse || fetch(event.request);
+      return cachedResponse || fetch(event.request).catch(() => new Response('', { status: 504 }));
     })
   );
 });

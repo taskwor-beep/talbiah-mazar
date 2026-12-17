@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 
-// Known landmark coordinates in Makkah & Madinah (used ONLY when explicitly matched)
 const KNOWN_LOCATIONS = {
   'فندق أبراج الكسوة': [21.4339, 39.8139],
   'الحرم المكي': [21.4225, 39.8262],
+  'المسجد الحرام': [21.4225, 39.8262],
   'غار حراء': [21.4578, 39.8592],
   'جبل ثور': [21.3783, 39.8504],
   'مسجد قباء': [24.4394, 39.6172],
@@ -13,6 +13,16 @@ const KNOWN_LOCATIONS = {
   'منى': [21.4133, 39.8933],
   'عرفات': [21.3547, 39.9842],
 };
+
+function escapeHtml(str) {
+  if (typeof str !== 'string') return '';
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 function extractCoordsFromString(str) {
   if (!str || typeof str !== 'string') return null;
@@ -29,19 +39,29 @@ function extractCoordsFromString(str) {
 
 function resolveKnownOrExtractedCoords(address) {
   if (!address || typeof address !== 'string') return null;
-  
-  // 1. Check if the address contains coordinates: e.g. "موقعي الحالي (21.4339, 39.8139)"
   const extracted = extractCoordsFromString(address);
   if (extracted) return extracted;
-
-  // 2. Check known landmarks
   for (const [key, coords] of Object.entries(KNOWN_LOCATIONS)) {
     if (address.includes(key) || key.includes(address)) {
       return coords;
     }
   }
-
   return null;
+}
+
+function isValidCoordPair(coords) {
+  return (
+    Array.isArray(coords) &&
+    coords.length === 2 &&
+    typeof coords[0] === 'number' &&
+    typeof coords[1] === 'number' &&
+    !isNaN(coords[0]) &&
+    !isNaN(coords[1]) &&
+    coords[0] >= -90 &&
+    coords[0] <= 90 &&
+    coords[1] >= -180 &&
+    coords[1] <= 180
+  );
 }
 
 export default function RideMap({
@@ -50,6 +70,7 @@ export default function RideMap({
   driverCoords = null,
   pickupCoords = null,
   dropoffCoords = null,
+  rideStatus = null,
   height = '340px',
   className = '',
   showControls = true
@@ -59,24 +80,30 @@ export default function RideMap({
   const [geocodedPickup, setGeocodedPickup] = useState(null);
   const [geocodedDropoff, setGeocodedDropoff] = useState(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [currentFocus, setCurrentFocus] = useState(null); // 'driver' | 'pickup' | 'dropoff' | 'all' | null
+  const [currentFocus, setCurrentFocus] = useState(null);
 
-  // Stored coordinate refs for instant camera focus
   const pCoordsRef = useRef(null);
   const dCoordsRef = useRef(null);
   const dvrCoordsRef = useRef(null);
   const boundsPointsRef = useRef([]);
 
-  // Marker instance refs to control popups and highlights
   const pickupMarkerRef = useRef(null);
   const dropoffMarkerRef = useRef(null);
   const driverMarkerRef = useRef(null);
+  const routeLineRef = useRef(null);
+  const driverLineRef = useRef(null);
+
   const hasInitialFittedRef = useRef(false);
   const userManualFocusRef = useRef(null);
 
-  const [activePoints, setActivePoints] = useState({ hasDriver: false, hasPickup: false, hasDropoff: false, totalPoints: 0 });
+  const [activePoints, setActivePoints] = useState({
+    hasDriver: false,
+    hasPickup: false,
+    hasDropoff: false,
+    totalPoints: 0
+  });
 
-  // Dynamic geocoding for custom addresses if coordinates not provided
+  // Geocode addresses only when explicit coordinates are missing
   useEffect(() => {
     let isMounted = true;
 
@@ -89,28 +116,26 @@ export default function RideMap({
         return;
       }
 
-      // Try OpenStreetMap Nominatim for real geocoding
       try {
         const cleanQuery = address.replace(/[()]/g, '').trim();
         if (cleanQuery.length < 3) return;
-        const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(cleanQuery)}&limit=1`, {
-          headers: { 'Accept-Language': 'ar,en' }
-        });
+        const res = await fetch(
+          `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(cleanQuery)}&limit=1`,
+          { headers: { 'Accept-Language': 'ar,en' } }
+        );
         const data = await res.json();
         if (isMounted && data && data.length > 0) {
           const coords = [parseFloat(data[0].lat), parseFloat(data[0].lon)];
           if (isPickup) setGeocodedPickup(coords);
           else setGeocodedDropoff(coords);
         }
-      } catch (e) {
-        // Quiet fallback
-      }
+      } catch (_) {}
     }
 
-    if (!pickupCoords) {
+    if (!isValidCoordPair(pickupCoords)) {
       geocodeAddress(pickupAddress, true);
     }
-    if (!dropoffCoords) {
+    if (!isValidCoordPair(dropoffCoords)) {
       geocodeAddress(dropoffAddress, false);
     }
 
@@ -119,13 +144,9 @@ export default function RideMap({
     };
   }, [pickupAddress, dropoffAddress, pickupCoords, dropoffCoords]);
 
-  // Handle map resize and body scroll on fullscreen toggle
+  // Handle fullscreen resize
   useEffect(() => {
-    if (isFullscreen) {
-      document.body.style.overflow = 'hidden';
-    } else {
-      document.body.style.overflow = '';
-    }
+    document.body.style.overflow = isFullscreen ? 'hidden' : '';
 
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') setIsFullscreen(false);
@@ -138,9 +159,9 @@ export default function RideMap({
         try {
           map.invalidateSize();
           if (boundsPointsRef.current.length > 1) {
-            map.fitBounds(L.latLngBounds(boundsPointsRef.current), { padding: [50, 50] });
+            map.fitBounds(L.latLngBounds(boundsPointsRef.current), { padding: [50, 50], maxZoom: 16 });
           }
-        } catch (e) {}
+        } catch (_) {}
       }
     };
 
@@ -155,26 +176,24 @@ export default function RideMap({
     };
   }, [isFullscreen]);
 
+  // Update markers & polylines smoothly without destroying existing layers
   useEffect(() => {
     if (!mapContainerRef.current) return;
 
-    // Resolve final coordinates
-    const pCoords = pickupCoords || geocodedPickup || resolveKnownOrExtractedCoords(pickupAddress);
-    const dCoords = dropoffCoords || geocodedDropoff || resolveKnownOrExtractedCoords(dropoffAddress);
-
-    // REAL DRIVER COORDINATES ONLY: Never invent fake driver coordinates!
-    const validDriverCoords = (driverCoords && Array.isArray(driverCoords) && driverCoords.length === 2 && !isNaN(driverCoords[0]) && !isNaN(driverCoords[1]))
-      ? driverCoords
-      : null;
+    const pCoords = isValidCoordPair(pickupCoords)
+      ? pickupCoords
+      : geocodedPickup || resolveKnownOrExtractedCoords(pickupAddress);
+    const dCoords = isValidCoordPair(dropoffCoords)
+      ? dropoffCoords
+      : geocodedDropoff || resolveKnownOrExtractedCoords(dropoffAddress);
+    const validDriverCoords = isValidCoordPair(driverCoords) ? driverCoords : null;
 
     pCoordsRef.current = pCoords;
     dCoordsRef.current = dCoords;
     dvrCoordsRef.current = validDriverCoords;
 
-    // Default center if no coordinates are known yet
     const initialCenter = validDriverCoords || pCoords || dCoords || [21.4225, 39.8262];
 
-    // Initialize map if not yet created
     if (!mapInstanceRef.current) {
       const map = L.map(mapContainerRef.current, {
         zoomControl: false,
@@ -187,9 +206,8 @@ export default function RideMap({
 
       L.control.zoom({ position: 'topleft' }).addTo(map);
 
-      // Reset manual focus when user pans or drags the map manually
       map.on('dragstart', () => {
-        userManualFocusRef.current = null;
+        userManualFocusRef.current = 'custom';
         setCurrentFocus(null);
       });
 
@@ -197,134 +215,168 @@ export default function RideMap({
     }
 
     const map = mapInstanceRef.current;
-
-    // Clear previous markers & polylines
-    map.eachLayer((layer) => {
-      if (layer instanceof L.Marker || layer instanceof L.Polyline) {
-        map.removeLayer(layer);
-      }
-    });
-
-    pickupMarkerRef.current = null;
-    dropoffMarkerRef.current = null;
-    driverMarkerRef.current = null;
-
     const boundsPoints = [];
+    const safePickupLabel = escapeHtml(pickupAddress || 'الموقع الحالي للمعتمر');
+    const safeDropoffLabel = escapeHtml(dropoffAddress || 'الوجهة المحددة');
 
-    // 1. Create Pickup Marker (Real Location)
+    // 1. Pickup Marker (update in place if exists)
     if (pCoords) {
-      const pickupIcon = L.divIcon({
-        className: 'custom-map-marker',
-        html: `
-          <div style="background-color: #16a34a; width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 14px rgba(22, 163, 74, 0.5); border: 3px solid #ffffff; position: relative;">
-            <span style="color: white; font-size: 16px; font-weight: 900;">📍</span>
-            <div style="position: absolute; inset: -6px; border: 2px solid #16a34a; border-radius: 50%; opacity: 0.6; animation: ping 2s cubic-bezier(0, 0, 0.2, 1) infinite;"></div>
-          </div>
-        `,
-        iconSize: [40, 40],
-        iconAnchor: [20, 20],
-        popupAnchor: [0, -22]
-      });
+      const pickupPopupHtml = `
+        <div dir="rtl" style="text-align: right; font-family: inherit; min-width: 170px;">
+          <div style="font-weight: 900; color: #16a34a; font-size: 13px; margin-bottom: 3px;">📍 موقع المعتمر (الانطلاق)</div>
+          <div style="font-size: 12px; color: #1f2937; font-weight: bold; line-height: 1.4;">${safePickupLabel}</div>
+        </div>
+      `;
 
-      const pMarker = L.marker(pCoords, { icon: pickupIcon })
-        .addTo(map)
-        .bindPopup(`
-          <div dir="rtl" style="text-align: right; font-family: inherit; min-width: 170px;">
-            <div style="font-weight: 900; color: #16a34a; font-size: 13px; margin-bottom: 3px;">📍 موقع المعتمر (الانطلاق)</div>
-            <div style="font-size: 12px; color: #1f2937; font-weight: bold; line-height: 1.4;">${pickupAddress || 'الموقع الحالي للمعتمر'}</div>
-          </div>
-        `, { autoPan: true, autoPanPadding: [30, 30] });
+      if (pickupMarkerRef.current) {
+        pickupMarkerRef.current.setLatLng(pCoords);
+        pickupMarkerRef.current.setPopupContent(pickupPopupHtml);
+      } else {
+        const pickupIcon = L.divIcon({
+          className: 'custom-map-marker',
+          html: `
+            <div style="background-color: #16a34a; width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 14px rgba(22, 163, 74, 0.5); border: 3px solid #ffffff; position: relative;">
+              <span style="color: white; font-size: 16px; font-weight: 900;">📍</span>
+              <div style="position: absolute; inset: -6px; border: 2px solid #16a34a; border-radius: 50%; opacity: 0.6; animation: ping 2s cubic-bezier(0, 0, 0.2, 1) infinite;"></div>
+            </div>
+          `,
+          iconSize: [40, 40],
+          iconAnchor: [20, 20],
+          popupAnchor: [0, -22]
+        });
 
-      pickupMarkerRef.current = pMarker;
-      pMarker.on('click', () => {
-        userManualFocusRef.current = 'pickup';
-        setCurrentFocus('pickup');
-      });
+        const pMarker = L.marker(pCoords, { icon: pickupIcon })
+          .addTo(map)
+          .bindPopup(pickupPopupHtml, { autoPan: true, autoPanPadding: [30, 30] });
+
+        pMarker.on('click', () => {
+          userManualFocusRef.current = 'pickup';
+          setCurrentFocus('pickup');
+        });
+        pickupMarkerRef.current = pMarker;
+      }
       boundsPoints.push(pCoords);
+    } else if (pickupMarkerRef.current) {
+      map.removeLayer(pickupMarkerRef.current);
+      pickupMarkerRef.current = null;
     }
 
-    // 2. Create Dropoff Marker (Real Destination)
+    // 2. Dropoff Marker (update in place if exists)
     if (dCoords) {
-      const dropoffIcon = L.divIcon({
-        className: 'custom-map-marker',
-        html: `
-          <div style="background-color: #dc2626; width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 14px rgba(220, 38, 38, 0.5); border: 3px solid #ffffff; position: relative;">
-            <span style="color: white; font-size: 16px; font-weight: 900;">🏁</span>
-          </div>
-        `,
-        iconSize: [40, 40],
-        iconAnchor: [20, 20],
-        popupAnchor: [0, -22]
-      });
+      const dropoffPopupHtml = `
+        <div dir="rtl" style="text-align: right; font-family: inherit; min-width: 170px;">
+          <div style="font-weight: 900; color: #dc2626; font-size: 13px; margin-bottom: 3px;">🏁 وجهة الوصول (النزول)</div>
+          <div style="font-size: 12px; color: #1f2937; font-weight: bold; line-height: 1.4;">${safeDropoffLabel}</div>
+        </div>
+      `;
 
-      const dMarker = L.marker(dCoords, { icon: dropoffIcon })
-        .addTo(map)
-        .bindPopup(`
-          <div dir="rtl" style="text-align: right; font-family: inherit; min-width: 170px;">
-            <div style="font-weight: 900; color: #dc2626; font-size: 13px; margin-bottom: 3px;">🏁 وجهة الوصول (النزول)</div>
-            <div style="font-size: 12px; color: #1f2937; font-weight: bold; line-height: 1.4;">${dropoffAddress || 'الوجهة المحددة'}</div>
-          </div>
-        `, { autoPan: true, autoPanPadding: [30, 30] });
+      if (dropoffMarkerRef.current) {
+        dropoffMarkerRef.current.setLatLng(dCoords);
+        dropoffMarkerRef.current.setPopupContent(dropoffPopupHtml);
+      } else {
+        const dropoffIcon = L.divIcon({
+          className: 'custom-map-marker',
+          html: `
+            <div style="background-color: #dc2626; width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 14px rgba(220, 38, 38, 0.5); border: 3px solid #ffffff; position: relative;">
+              <span style="color: white; font-size: 16px; font-weight: 900;">🏁</span>
+            </div>
+          `,
+          iconSize: [40, 40],
+          iconAnchor: [20, 20],
+          popupAnchor: [0, -22]
+        });
 
-      dropoffMarkerRef.current = dMarker;
-      dMarker.on('click', () => {
-        userManualFocusRef.current = 'dropoff';
-        setCurrentFocus('dropoff');
-      });
+        const dMarker = L.marker(dCoords, { icon: dropoffIcon })
+          .addTo(map)
+          .bindPopup(dropoffPopupHtml, { autoPan: true, autoPanPadding: [30, 30] });
+
+        dMarker.on('click', () => {
+          userManualFocusRef.current = 'dropoff';
+          setCurrentFocus('dropoff');
+        });
+        dropoffMarkerRef.current = dMarker;
+      }
       boundsPoints.push(dCoords);
+    } else if (dropoffMarkerRef.current) {
+      map.removeLayer(dropoffMarkerRef.current);
+      dropoffMarkerRef.current = null;
     }
 
-    // 3. Create Driver Marker ONLY if real GPS coordinates exist
+    // 3. Driver Marker (smoothly move with setLatLng without closing open popups!)
     if (validDriverCoords) {
-      const driverIcon = L.divIcon({
-        className: 'custom-map-marker',
-        html: `
-          <div style="background-color: #ea580c; width: 46px; height: 46px; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 16px rgba(234, 88, 12, 0.6); border: 3px solid #ffffff; position: relative;">
-            <span style="font-size: 24px;">🚗</span>
-            <div style="position: absolute; inset: -6px; border: 2px solid #ea580c; border-radius: 50%; opacity: 0.7; animation: ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;"></div>
-          </div>
-        `,
-        iconSize: [46, 46],
-        iconAnchor: [23, 23],
-        popupAnchor: [0, -25]
-      });
+      if (driverMarkerRef.current) {
+        driverMarkerRef.current.setLatLng(validDriverCoords);
+      } else {
+        const driverIcon = L.divIcon({
+          className: 'custom-map-marker',
+          html: `
+            <div style="background-color: #ea580c; width: 46px; height: 46px; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 16px rgba(234, 88, 12, 0.6); border: 3px solid #ffffff; position: relative;">
+              <span style="font-size: 24px;">🚗</span>
+              <div style="position: absolute; inset: -6px; border: 2px solid #ea580c; border-radius: 50%; opacity: 0.7; animation: ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;"></div>
+            </div>
+          `,
+          iconSize: [46, 46],
+          iconAnchor: [23, 23],
+          popupAnchor: [0, -25]
+        });
 
-      const dvrMarker = L.marker(validDriverCoords, { icon: driverIcon })
-        .addTo(map)
-        .bindPopup(`
-          <div dir="rtl" style="text-align: right; font-family: inherit; min-width: 170px;">
-            <div style="font-weight: 900; color: #ea580c; font-size: 13px; margin-bottom: 3px;">🚗 موقع السائق المباشر (GPS)</div>
-            <div style="font-size: 11px; color: #4b5563; font-weight: bold;">يتم تحديث موقع السيارة مباشرة أثناء السير</div>
-          </div>
-        `, { autoPan: true, autoPanPadding: [30, 30] });
+        const dvrMarker = L.marker(validDriverCoords, { icon: driverIcon, zIndexOffset: 500 })
+          .addTo(map)
+          .bindPopup(`
+            <div dir="rtl" style="text-align: right; font-family: inherit; min-width: 170px;">
+              <div style="font-weight: 900; color: #ea580c; font-size: 13px; margin-bottom: 3px;">🚗 موقع السائق المباشر (GPS)</div>
+              <div style="font-size: 11px; color: #4b5563; font-weight: bold;">يتم تحديث موقع السيارة مباشرة أثناء السير</div>
+            </div>
+          `, { autoPan: true, autoPanPadding: [30, 30] });
 
-      driverMarkerRef.current = dvrMarker;
-      dvrMarker.on('click', () => {
-        userManualFocusRef.current = 'driver';
-        setCurrentFocus('driver');
-      });
+        dvrMarker.on('click', () => {
+          userManualFocusRef.current = 'driver';
+          setCurrentFocus('driver');
+        });
+        driverMarkerRef.current = dvrMarker;
+      }
       boundsPoints.push(validDriverCoords);
+    } else if (driverMarkerRef.current) {
+      map.removeLayer(driverMarkerRef.current);
+      driverMarkerRef.current = null;
     }
 
-    // 4. Connect route polyline if both points exist
+    // 4. Route Polyline (Pickup -> Dropoff)
     if (pCoords && dCoords) {
-      const latlngs = [pCoords, dCoords];
-      L.polyline(latlngs, {
-        color: '#ea580c',
-        weight: 4,
-        opacity: 0.8,
-        dashArray: '8, 8'
-      }).addTo(map);
+      if (routeLineRef.current) {
+        routeLineRef.current.setLatLngs([pCoords, dCoords]);
+      } else {
+        routeLineRef.current = L.polyline([pCoords, dCoords], {
+          color: '#ea580c',
+          weight: 4,
+          opacity: 0.8,
+          dashArray: '8, 8'
+        }).addTo(map);
+      }
+    } else if (routeLineRef.current) {
+      map.removeLayer(routeLineRef.current);
+      routeLineRef.current = null;
     }
 
-    // Connect line between Driver and Pickup if driver is approaching
-    if (validDriverCoords && pCoords) {
-      L.polyline([validDriverCoords, pCoords], {
-        color: '#2563eb',
-        weight: 3,
-        opacity: 0.7,
-        dashArray: '4, 4'
-      }).addTo(map);
+    // 5. Driver Approach/Trip Line:
+    // If in_transit, connect Driver -> Dropoff; otherwise Driver -> Pickup
+    const targetPoint = rideStatus === 'in_transit' && dCoords ? dCoords : pCoords;
+    const lineColor = rideStatus === 'in_transit' ? '#10b981' : '#2563eb';
+    if (validDriverCoords && targetPoint) {
+      if (driverLineRef.current) {
+        driverLineRef.current.setLatLngs([validDriverCoords, targetPoint]);
+        driverLineRef.current.setStyle({ color: lineColor });
+      } else {
+        driverLineRef.current = L.polyline([validDriverCoords, targetPoint], {
+          color: lineColor,
+          weight: 3.5,
+          opacity: 0.85,
+          dashArray: '5, 5'
+        }).addTo(map);
+      }
+    } else if (driverLineRef.current) {
+      map.removeLayer(driverLineRef.current);
+      driverLineRef.current = null;
     }
 
     boundsPointsRef.current = boundsPoints;
@@ -335,19 +387,18 @@ export default function RideMap({
       totalPoints: boundsPoints.length
     });
 
-    // Adjust view: Only fitBounds initially or if user hasn't explicitly focused on a specific marker
-    if (!hasInitialFittedRef.current || !userManualFocusRef.current) {
+    // Fit map ONLY once initially (or smoothly follow driver when user chose driver focus)
+    if (!hasInitialFittedRef.current && boundsPoints.length > 0) {
       if (boundsPoints.length > 1) {
         map.fitBounds(L.latLngBounds(boundsPoints), { padding: [50, 50], maxZoom: 16 });
-        hasInitialFittedRef.current = true;
-      } else if (boundsPoints.length === 1) {
+      } else {
         map.setView(boundsPoints[0], 16);
-        hasInitialFittedRef.current = true;
       }
+      hasInitialFittedRef.current = true;
     } else if (userManualFocusRef.current === 'driver' && validDriverCoords) {
       try {
         map.panTo(validDriverCoords, { animate: true });
-      } catch (e) {}
+      } catch (_) {}
     }
 
     const invTimer = setTimeout(() => {
@@ -355,28 +406,32 @@ export default function RideMap({
       if (currentMap && currentMap._mapPane && mapContainerRef.current) {
         try {
           currentMap.invalidateSize();
-        } catch (e) {}
+        } catch (_) {}
       }
     }, 200);
 
     return () => {
       clearTimeout(invTimer);
     };
-
-  }, [pickupAddress, dropoffAddress, driverCoords, pickupCoords, dropoffCoords, geocodedPickup, geocodedDropoff]);
+  }, [pickupAddress, dropoffAddress, driverCoords, pickupCoords, dropoffCoords, geocodedPickup, geocodedDropoff, rideStatus]);
 
   useEffect(() => {
     return () => {
       if (mapInstanceRef.current) {
         try {
           mapInstanceRef.current.remove();
-        } catch (e) {}
+        } catch (_) {}
         mapInstanceRef.current = null;
       }
+      pickupMarkerRef.current = null;
+      dropoffMarkerRef.current = null;
+      driverMarkerRef.current = null;
+      routeLineRef.current = null;
+      driverLineRef.current = null;
+      hasInitialFittedRef.current = false;
     };
   }, []);
 
-  // Control handlers
   const handleFocusDriver = () => {
     setCurrentFocus('driver');
     userManualFocusRef.current = 'driver';
@@ -385,10 +440,8 @@ export default function RideMap({
     if (map && map._mapPane && coords) {
       try {
         map.setView(coords, 17, { animate: true });
-        if (driverMarkerRef.current) {
-          driverMarkerRef.current.openPopup();
-        }
-      } catch (e) {}
+        driverMarkerRef.current?.openPopup();
+      } catch (_) {}
     }
   };
 
@@ -400,10 +453,8 @@ export default function RideMap({
     if (map && map._mapPane && coords) {
       try {
         map.setView(coords, 17, { animate: true });
-        if (pickupMarkerRef.current) {
-          pickupMarkerRef.current.openPopup();
-        }
-      } catch (e) {}
+        pickupMarkerRef.current?.openPopup();
+      } catch (_) {}
     }
   };
 
@@ -415,16 +466,14 @@ export default function RideMap({
     if (map && map._mapPane && coords) {
       try {
         map.setView(coords, 17, { animate: true });
-        if (dropoffMarkerRef.current) {
-          dropoffMarkerRef.current.openPopup();
-        }
-      } catch (e) {}
+        dropoffMarkerRef.current?.openPopup();
+      } catch (_) {}
     }
   };
 
   const handleFitAll = () => {
     setCurrentFocus('all');
-    userManualFocusRef.current = null;
+    userManualFocusRef.current = 'all';
     const map = mapInstanceRef.current;
     if (map && map._mapPane && boundsPointsRef.current.length > 0) {
       try {
@@ -432,23 +481,22 @@ export default function RideMap({
         if (boundsPointsRef.current.length === 1) {
           map.setView(boundsPointsRef.current[0], 15, { animate: true });
         } else {
-          map.fitBounds(L.latLngBounds(boundsPointsRef.current), { padding: [50, 50] });
+          map.fitBounds(L.latLngBounds(boundsPointsRef.current), { padding: [50, 50], maxZoom: 16 });
         }
-      } catch (e) {}
+      } catch (_) {}
     }
   };
 
   return (
-    <div 
-      className={isFullscreen 
-        ? 'fixed inset-0 z-[99999] h-screen w-screen bg-white' 
+    <div
+      className={isFullscreen
+        ? 'fixed inset-0 z-[99999] h-screen w-screen bg-white'
         : `relative w-full rounded-3xl overflow-hidden border border-orange-200 shadow-md z-0 ${className}`
-      } 
+      }
       style={{ height: isFullscreen ? '100vh' : height }}
     >
       <div ref={mapContainerRef} className="w-full h-full" />
-      
-      {/* Top Header Bar when in Fullscreen */}
+
       {isFullscreen ? (
         <div className="absolute top-3 left-3 right-3 z-[500] flex items-center justify-between pointer-events-none">
           <button
@@ -459,14 +507,13 @@ export default function RideMap({
             <span>✕</span>
             <span>تصغير الخريطة (رجوع)</span>
           </button>
-          
+
           <div className="pointer-events-auto bg-white/95 backdrop-blur px-3.5 py-1.5 rounded-full text-xs font-black text-gray-800 shadow-lg border border-gray-200 flex items-center gap-2">
             <span className={`w-2.5 h-2.5 rounded-full ${activePoints.hasDriver ? 'bg-orange-500 animate-pulse' : 'bg-green-500'}`}></span>
             <span>{activePoints.hasDriver ? '🚗 تتبع السائق مباشر' : '📍 مسار الرحلة'}</span>
           </div>
         </div>
       ) : (
-        /* Top Controls in Normal Embedded View */
         <>
           <button
             type="button"
@@ -480,12 +527,11 @@ export default function RideMap({
 
           <div className="absolute top-3 right-3 z-[400] bg-white/95 backdrop-blur px-3 py-1.5 rounded-full text-xs font-black text-gray-800 shadow-sm border border-gray-100 flex items-center gap-1.5">
             <span className={`w-2.5 h-2.5 rounded-full ${activePoints.hasDriver ? 'bg-orange-500 animate-pulse' : 'bg-green-500'}`}></span>
-            {activePoints.hasDriver ? '🚗 موقع السائق' : '📍 المسار'}
+            {activePoints.hasDriver ? '🚗 تتبع مباشر' : '📍 المسار'}
           </div>
         </>
       )}
 
-      {/* Floating Focus and Quick Action Buttons */}
       {showControls && (
         <div className="absolute bottom-3 right-3 left-3 sm:left-auto z-[400] flex flex-wrap gap-1.5 bg-white/95 backdrop-blur-md p-1.5 rounded-2xl shadow-xl border border-gray-200/80">
           {activePoints.hasDriver && (
@@ -497,7 +543,7 @@ export default function RideMap({
                   ? 'bg-orange-500 text-white shadow-md ring-2 ring-orange-300'
                   : 'bg-orange-50 hover:bg-orange-100 text-orange-700'
               }`}
-              title="الانتقال إلى موقع السائق وتحديده"
+              title="الانتقال إلى موقع السائق وتتبعه"
             >
               <span>🚗</span>
               <span>موقع السائق</span>
@@ -514,7 +560,7 @@ export default function RideMap({
                   ? 'bg-green-600 text-white shadow-md ring-2 ring-green-300'
                   : 'bg-green-50 hover:bg-green-100 text-green-700'
               }`}
-              title="الانتقال إلى موقع المعتمر وتحديده"
+              title="الانتقال إلى موقع المعتمر"
             >
               <span>👤</span>
               <span>المعتمر</span>
@@ -531,7 +577,7 @@ export default function RideMap({
                   ? 'bg-red-600 text-white shadow-md ring-2 ring-red-300'
                   : 'bg-red-50 hover:bg-red-100 text-red-700'
               }`}
-              title="الانتقال إلى وجهة النزول وتحديدها"
+              title="الانتقال إلى وجهة النزول"
             >
               <span>🏁</span>
               <span>الوجهة</span>
@@ -555,13 +601,12 @@ export default function RideMap({
             </button>
           )}
 
-          {/* Quick Bottom Toggle for Mobile Users */}
           <button
             type="button"
             onClick={() => setIsFullscreen(!isFullscreen)}
             className={`flex-1 sm:flex-initial flex items-center justify-center gap-1 px-3 py-1.5 rounded-xl text-xs font-black shadow-xs transition active:scale-95 ${
-              isFullscreen 
-                ? 'bg-red-50 hover:bg-red-100 text-red-600' 
+              isFullscreen
+                ? 'bg-red-50 hover:bg-red-100 text-red-600'
                 : 'bg-orange-50 hover:bg-orange-100 text-orange-700'
             }`}
             title={isFullscreen ? 'تصغير الخريطة' : 'تكبير الخريطة'}

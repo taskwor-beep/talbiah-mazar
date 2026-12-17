@@ -9,7 +9,7 @@ import AdminDashboard from './components/AdminDashboard';
 import GlobalPopups from './components/GlobalPopups';
 import OEMBatteryModal from './components/OEMBatteryModal';
 import DeveloperDiagnosticsModal from './components/DeveloperDiagnosticsModal';
-import { loginOneSignal, logoutOneSignal, requestNotificationPermission } from './lib/onesignal';
+import { loginOneSignalUser, logoutOneSignal, requestNotificationPermission } from './lib/onesignal';
 
 export default function App() {
   const [pickup, setPickup] = useState('');
@@ -60,21 +60,28 @@ export default function App() {
   }, [isLoggedIn, currentView, userName, userRole, userId, userEmail]);
 
   React.useEffect(() => {
-    if (isLoggedIn && userId) {
-      loginOneSignal(userId, userRole, userName);
-      requestNotificationPermission();
+    if (!isLoggedIn || !userId) return;
 
-      if (typeof window !== 'undefined' && window.NativeBridge) {
-        window.NativeBridge.setUserSession?.(
-          userRole,
-          String(userId),
-          null,
-          import.meta.env.VITE_SUPABASE_URL,
-          import.meta.env.VITE_SUPABASE_ANON_KEY
-        );
-        window.NativeBridge.startBackgroundService?.();
+    const syncIdentity = () => {
+      loginOneSignalUser(userId, userRole, userName);
+    };
+
+    syncIdentity();
+    requestNotificationPermission();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncIdentity();
       }
-    }
+    };
+
+    window.addEventListener('focus', syncIdentity);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      window.removeEventListener('focus', syncIdentity);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [isLoggedIn, userId, userRole, userName]);
 
   React.useEffect(() => {
@@ -82,10 +89,14 @@ export default function App() {
     if (search.includes('admin') && !isLoggedIn) {
       openAuthModal('admin_login');
     } else if (search.includes('payment_status')) {
-      // Returning from Chargily payment gateway
-      setIsLoggedIn(true);
-      setCurrentView('dashboard');
-      setUserRole('pilgrim');
+      const savedUserId = localStorage.getItem('userId');
+      if (savedUserId) {
+        setIsLoggedIn(true);
+        setCurrentView('dashboard');
+        setUserRole(localStorage.getItem('userRole') || 'pilgrim');
+      } else {
+        openAuthModal('pilgrim_login');
+      }
     }
   }, [isLoggedIn]);
 
@@ -141,7 +152,7 @@ export default function App() {
         closeAuthModal();
 
         // Principle 4: OneSignal login with external_id (UUID)
-        loginOneSignal(data.id, data.role, data.full_name);
+        loginOneSignalUser(data.id, data.role, data.full_name);
 
         toast.success('تم إنشاء الحساب بنجاح!', { id: toastId });
       } else if (authType === 'admin_login' && phoneInput === 'admin' && passwordInput === 'admin') {
@@ -153,6 +164,7 @@ export default function App() {
          setIsLoggedIn(true);
          setCurrentView('dashboard');
          closeAuthModal();
+         loginOneSignalUser('admin_master', 'admin', 'المدير العام');
          toast.success('تم تسجيل الدخول كمدير', { id: toastId });
       } else {
          const { data, error } = await supabase.from('users')
@@ -174,7 +186,7 @@ export default function App() {
          closeAuthModal();
 
          // Principle 4: OneSignal login with external_id (UUID)
-         loginOneSignal(data.id, data.role, data.full_name);
+         loginOneSignalUser(data.id, data.role, data.full_name);
 
          toast.success('تم تسجيل الدخول بنجاح!', { id: toastId });
       }
@@ -184,11 +196,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
-    // Principle 4: Clean OneSignal session
     logoutOneSignal();
-    if (typeof window !== 'undefined' && window.NativeBridge) {
-      window.NativeBridge.stopBackgroundService?.();
-    }
     setIsLoggedIn(false);
     setCurrentView('landing');
     setUserName('');
@@ -197,6 +205,20 @@ export default function App() {
     localStorage.removeItem('userId');
     localStorage.removeItem('userEmail');
     toast('تم تسجيل الخروج');
+  };
+
+  const handleHeroSearch = (customDropoff = null) => {
+    const chosenDropoff = typeof customDropoff === 'string' ? customDropoff : dropoff;
+    try {
+      if (pickup.trim()) sessionStorage.setItem('mazar_draft_pickup', pickup.trim());
+      if (chosenDropoff && chosenDropoff.trim()) sessionStorage.setItem('mazar_draft_dropoff', chosenDropoff.trim());
+    } catch (_) {}
+
+    if (isLoggedIn) {
+      setCurrentView('dashboard');
+    } else {
+      openAuthModal('pilgrim_login');
+    }
   };
 
   if (isLoggedIn && currentView === 'dashboard') {
@@ -213,7 +235,13 @@ export default function App() {
           userRole={userRole}
         />
         {userRole === 'admin' ? (
-          <AdminDashboard userName={userName || 'مدير النظام'} onLogout={handleLogout} onGoHome={() => setCurrentView('landing')} />
+          <AdminDashboard
+            userName={userName || 'مدير النظام'}
+            userEmail={userEmail}
+            onOpenDiagnostics={() => setIsDiagnosticsOpen(true)}
+            onLogout={handleLogout}
+            onGoHome={() => setCurrentView('landing')}
+          />
         ) : userRole === 'driver' ? (
           <DriverDashboard 
             userName={userName} 
@@ -387,7 +415,7 @@ export default function App() {
                   />
                 </div>
                 
-                <button className="w-full bg-gradient-to-r from-red-600 to-orange-500 text-white font-bold text-lg py-4 rounded-2xl hover:shadow-[0_10px_25px_rgba(234,88,12,0.3)] hover:-translate-y-1 transition-all flex items-center justify-center gap-2">
+                <button type="button" onClick={() => handleHeroSearch()} className="w-full bg-gradient-to-r from-red-600 to-orange-500 text-white font-bold text-lg py-4 rounded-2xl hover:shadow-[0_10px_25px_rgba(234,88,12,0.3)] hover:-translate-y-1 transition-all flex items-center justify-center gap-2">
                   <Search size={24} />
                   ابحث عن سائق
                 </button>
@@ -401,6 +429,7 @@ export default function App() {
               {mazarat.map((place, idx) => (
                 <div 
                   key={idx} 
+                  onClick={() => handleHeroSearch(place.name)}
                   className={`absolute bg-white p-5 rounded-3xl shadow-xl border border-gray-50 w-72 backdrop-blur-sm transition-transform hover:scale-105 cursor-pointer
                     ${idx === 0 ? 'top-10 right-0 z-30' : idx === 1 ? 'top-40 left-10 z-20' : 'bottom-10 right-20 z-10'}
                   `}
@@ -520,6 +549,7 @@ export default function App() {
                   </label>
                   <input 
                     type="tel" 
+                    autoComplete="username"
                     className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition text-left"
                     placeholder={authType === 'admin_login' ? "admin" : "+966 5X XXX XXXX"}
                     dir="ltr"

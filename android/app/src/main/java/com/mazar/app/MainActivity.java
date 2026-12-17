@@ -20,22 +20,37 @@ import android.provider.Settings;
 import android.webkit.JavascriptInterface;
 import androidx.core.app.NotificationCompat;
 import com.getcapacitor.BridgeActivity;
+import com.google.firebase.FirebaseApp;
+import com.google.firebase.messaging.FirebaseMessaging;
+import com.onesignal.Continue;
+import com.onesignal.OneSignal;
 
 public class MainActivity extends BridgeActivity {
 
-    public static final String NOTIFICATION_CHANNEL_ID = "default_notification_channel";
+    public static final String URGENT_CHANNEL_ID = "urgent_notification_channel";
+    public static final String DEFAULT_CHANNEL_ID = "default_notification_channel";
+    private static final String ONESIGNAL_APP_ID = "a6871e60-16a7-424e-a111-f6a2ee2a5f78";
+    private static final String PREFS_NAME = "mazar_prefs";
+    private static volatile String cachedFcmToken = "";
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // Principle 3: Setup Notification Channel with IMPORTANCE_HIGH (Android 8.0+ / Android 13+)
-        createDefaultNotificationChannel();
+        // 1. Setup high-importance Android notification channels (Doc 1 & Doc 2)
+        createNotificationChannel(URGENT_CHANNEL_ID, "إشعارات مزار الفورية العاجلة", "تنبيهات الطلبات وتحديثات الرحلة الفورية");
+        createNotificationChannel(DEFAULT_CHANNEL_ID, "إشعارات مزار العامة", "قناة الإشعارات الافتراضية لتطبيق مزار");
 
-        // Request POST_NOTIFICATIONS runtime permission on Android 13+ (API 33+)
+        // 2. Request POST_NOTIFICATIONS runtime permission on Android 13+ (API 33+)
         requestNotificationRuntimePermission();
 
-        // Principle 2: Setup Native Bridge for OEM Battery Management (Xiaomi, Huawei, Oppo, etc.)
+        // 3. Initialize OneSignal Android Native SDK safely
+        initNativeOneSignal();
+
+        // 4. Cache FCM token safely if google-services.json / FirebaseApp is configured
+        fetchAndCacheFcmToken();
+
+        // 5. Expose NativeBridge to WebView
         setupNativeBridge();
     }
 
@@ -49,22 +64,32 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         setupNativeBridge();
+        fetchAndCacheFcmToken();
     }
 
-    @Override
-    public void onPause() {
-        super.onPause();
-        if (this.bridge != null && this.bridge.getWebView() != null) {
-            this.bridge.getWebView().resumeTimers();
+    private void initNativeOneSignal() {
+        try {
+            OneSignal.initWithContext(this, ONESIGNAL_APP_ID);
+        } catch (Throwable t) {
+            t.printStackTrace();
         }
     }
 
-    @Override
-    public void onStop() {
-        super.onStop();
-        if (this.bridge != null && this.bridge.getWebView() != null) {
-            this.bridge.getWebView().resumeTimers();
-        }
+    private void fetchAndCacheFcmToken() {
+        try {
+            if (FirebaseApp.getApps(this).isEmpty()) {
+                return;
+            }
+            FirebaseMessaging.getInstance().getToken().addOnCompleteListener(task -> {
+                if (task.isSuccessful() && task.getResult() != null && !task.getResult().isEmpty()) {
+                    cachedFcmToken = task.getResult();
+                    try {
+                        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                        prefs.edit().putString("fcm_token", cachedFcmToken).apply();
+                    } catch (Exception ignored) {}
+                }
+            });
+        } catch (Throwable ignored) {}
     }
 
     private void requestNotificationRuntimePermission() {
@@ -75,16 +100,16 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private void createDefaultNotificationChannel() {
+    private void createNotificationChannel(String channelId, String channelName, String description) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationManager notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (notificationManager != null) {
                 NotificationChannel channel = new NotificationChannel(
-                    NOTIFICATION_CHANNEL_ID,
-                    "إشعارات مزار الفورية",
+                    channelId,
+                    channelName,
                     NotificationManager.IMPORTANCE_HIGH
                 );
-                channel.setDescription("قناة إشعارات المشاوير والطلبات الفورية لتطبيق مزار");
+                channel.setDescription(description);
                 channel.enableLights(true);
                 channel.setLightColor(Color.parseColor("#E65100"));
                 channel.enableVibration(true);
@@ -118,6 +143,60 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public String getFcmToken() {
+            if (cachedFcmToken != null && !cachedFcmToken.isEmpty()) {
+                return cachedFcmToken;
+            }
+            try {
+                SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                return prefs.getString("fcm_token", "");
+            } catch (Exception ignored) {}
+            return "";
+        }
+
+        @JavascriptInterface
+        public String getOneSignalSubscriptionId() {
+            try {
+                String id = OneSignal.getUser().getPushSubscription().getId();
+                return id != null ? id : "";
+            } catch (Throwable ignored) {}
+            return "";
+        }
+
+        @JavascriptInterface
+        public void requestPushPermissionNative() {
+            try {
+                OneSignal.getNotifications().requestPermission(true, Continue.none());
+                OneSignal.getUser().getPushSubscription().optIn();
+            } catch (Throwable ignored) {}
+        }
+
+        @JavascriptInterface
+        public void loginOneSignalNative(String userId, String role, String driverId) {
+            try {
+                if (userId != null && !userId.trim().isEmpty()) {
+                    OneSignal.login(userId.trim());
+                    OneSignal.getUser().addTag("user_id", userId.trim());
+                }
+                if (role != null && !role.trim().isEmpty()) {
+                    OneSignal.getUser().addTag("role", role.trim());
+                }
+                if (driverId != null && !driverId.trim().isEmpty()) {
+                    OneSignal.getUser().addTag("driver_id", driverId.trim());
+                }
+            } catch (Throwable t) {
+                t.printStackTrace();
+            }
+        }
+
+        @JavascriptInterface
+        public void logoutOneSignalNative() {
+            try {
+                OneSignal.logout();
+            } catch (Throwable ignored) {}
+        }
+
+        @JavascriptInterface
         public void showNotification(String title, String message, String url) {
             try {
                 NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -146,7 +225,7 @@ public class MainActivity extends BridgeActivity {
                     smallIcon = android.R.drawable.ic_dialog_info;
                 }
 
-                NotificationCompat.Builder builder = new NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_ID)
+                NotificationCompat.Builder builder = new NotificationCompat.Builder(context, URGENT_CHANNEL_ID)
                     .setSmallIcon(smallIcon)
                     .setContentTitle(title != null ? title : "مزار")
                     .setContentText(message != null ? message : "")
@@ -243,55 +322,6 @@ public class MainActivity extends BridgeActivity {
                 context.startActivity(intent);
             } catch (Exception e) {
                 e.printStackTrace();
-            }
-        }
-
-        @JavascriptInterface
-        public void setUserSession(String role, String userId, String driverId, String supabaseUrl, String supabaseKey) {
-            try {
-                SharedPreferences prefs = context.getSharedPreferences(MazarBackgroundService.PREFS_NAME, Context.MODE_PRIVATE);
-                SharedPreferences.Editor editor = prefs.edit();
-                if (role != null) editor.putString(MazarBackgroundService.PREF_ROLE, role);
-                if (userId != null) editor.putString(MazarBackgroundService.PREF_USER_ID, userId);
-                if (driverId != null) editor.putString(MazarBackgroundService.PREF_DRIVER_ID, driverId);
-                if (supabaseUrl != null) editor.putString(MazarBackgroundService.PREF_SUPABASE_URL, supabaseUrl);
-                if (supabaseKey != null) editor.putString(MazarBackgroundService.PREF_SUPABASE_KEY, supabaseKey);
-                editor.apply();
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
-        }
-
-        @JavascriptInterface
-        public void startBackgroundService() {
-            try {
-                Intent serviceIntent = new Intent(context, MazarBackgroundService.class);
-                serviceIntent.setAction(MazarBackgroundService.ACTION_START);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(serviceIntent);
-                } else {
-                    context.startService(serviceIntent);
-                }
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
-        }
-
-        @JavascriptInterface
-        public void stopBackgroundService() {
-            try {
-                Intent serviceIntent = new Intent(context, MazarBackgroundService.class);
-                serviceIntent.setAction(MazarBackgroundService.ACTION_STOP);
-                context.startService(serviceIntent);
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
-        }
-
-        @JavascriptInterface
-        public void markOrderAlerted(String orderId) {
-            if (orderId != null) {
-                MazarBackgroundService.alertedOrderIds.add(orderId);
             }
         }
     }

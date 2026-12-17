@@ -5,7 +5,7 @@ import { supabase } from '../lib/supabase';
 import Footer from './Footer';
 import RideMap from './RideMap';
 import { playNewOrderAlert, playSuccessChime, playUrgentAlert, playCancelChime } from '../lib/sound';
-import { setOneSignalRole, requestNotificationPermission, showExternalNotification, sendPushNotification } from '../lib/onesignal';
+import { loginOneSignalUser, requestNotificationPermission, showExternalNotification, sendPushNotification } from '../lib/onesignal';
 import { getReliablePosition } from '../lib/geo';
 
 export default function DriverDashboard({ userName, userId: propUserId, onLogout, onGoHome }) {
@@ -22,6 +22,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
   const [pricePrompt, setPricePrompt] = useState(null);
   const [newOfferPrice, setNewOfferPrice] = useState('');
   const [rejectedOrders, setRejectedOrders] = useState([]);
+  const [dismissedOrderIds, setDismissedOrderIds] = useState([]);
 
   // Driver Profile & Edit State
   const [driverProfile, setDriverProfile] = useState({
@@ -64,18 +65,27 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
   const [activeRide, setActiveRide] = useState(null);
   const [myDriverCoords, setMyDriverCoords] = useState(null);
   const activeRideRef = React.useRef(null);
+  const lastGpsUploadRef = React.useRef(0);
+  const knownOrderIdsRef = React.useRef(new Set());
+  const hasInitializedOrdersRef = React.useRef(false);
+  const dismissedOrderIdsRef = React.useRef([]);
 
-
-  // Track driver live GPS only when there is an active ride
   useEffect(() => {
-    if (!navigator.geolocation || !activeRide) return;
+    dismissedOrderIdsRef.current = dismissedOrderIds;
+  }, [dismissedOrderIds]);
+
+  // Track driver live GPS only when there is an active ride (throttled DB writes every 5s)
+  useEffect(() => {
+    if (!navigator.geolocation || !activeRide?.id || !isOnline) return;
 
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
         const coords = [pos.coords.latitude, pos.coords.longitude];
         setMyDriverCoords(coords);
 
-        if (driverId) {
+        const now = Date.now();
+        if (driverId && now - lastGpsUploadRef.current >= 5000) {
+          lastGpsUploadRef.current = now;
           supabase.from('drivers').update({
             current_latitude: coords[0],
             current_longitude: coords[1],
@@ -92,33 +102,41 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     return () => {
       navigator.geolocation.clearWatch(watchId);
     };
-  }, [driverId, activeRide]);
+  }, [driverId, activeRide?.id, isOnline]);
 
   useEffect(() => {
     const currentUserId = propUserId || localStorage.getItem('userId');
-    setOneSignalRole('driver', userName, currentUserId, driverId);
+    loginOneSignalUser(currentUserId, 'driver', userName, driverId);
     requestNotificationPermission();
     fetchDriverData();
-    // Do not call handleRefreshDriverGps() on initial mount to respect user request
   }, [userName, propUserId]);
 
-  useEffect(() => {
-    if (typeof window !== 'undefined' && window.NativeBridge) {
-      if (isOnline) {
-        window.NativeBridge.startBackgroundService?.();
-      } else {
-        window.NativeBridge.stopBackgroundService?.();
-      }
+  const handleToggleOnline = async (nextOnline) => {
+    setIsOnline(nextOnline);
+    if (driverId) {
+      await supabase.from('drivers').update({ is_online: nextOnline }).eq('id', driverId);
     }
-  }, [isOnline]);
+    if (nextOnline) {
+      fetchDriverData();
+    }
+  };
 
   const fetchDriverData = async () => {
-    // Get driver by user name, or just first driver
-    const { data: userData } = await supabase.from('users').select('*').eq('full_name', userName).limit(1).maybeSingle();
+    const targetUserId = propUserId || localStorage.getItem('userId');
+    let userData = null;
+
+    if (targetUserId) {
+      const { data } = await supabase.from('users').select('*').eq('id', targetUserId).maybeSingle();
+      userData = data;
+    } else if (userName) {
+      const { data } = await supabase.from('users').select('*').eq('full_name', userName).limit(1).maybeSingle();
+      userData = data;
+    }
+
     let currentDriverId = null;
     let currentDriverRating = 5.0;
-    const currentUserId = userData?.id || propUserId || localStorage.getItem('userId');
-    
+    const currentUserId = userData?.id || targetUserId;
+
     if (userData) {
       const { data: driverInfo } = await supabase.from('drivers').select('*').eq('user_id', userData.id).limit(1).maybeSingle();
       if (driverInfo) {
@@ -147,36 +165,9 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
         });
       }
     }
-    
-    // Fallback if not found
-    if (!currentDriverId) {
-      const { data: firstDriver } = await supabase.from('drivers').select('*, users(*)').limit(1).maybeSingle();
-      if (firstDriver) {
-        currentDriverId = firstDriver.id;
-        if (firstDriver.status) setDriverStatus(firstDriver.status);
-        if (firstDriver.rating) currentDriverRating = firstDriver.rating;
 
-        const fallbackUser = firstDriver.users;
-        const profileData = {
-          userId: fallbackUser?.id || null,
-          driverId: firstDriver.id,
-          full_name: fallbackUser?.full_name || userName,
-          phone_number: fallbackUser?.phone_number || '',
-          vehicle_type: firstDriver.vehicle_type || 'سيارة سيدان',
-          license_plate: firstDriver.license_plate || '',
-          rating: firstDriver.rating || 5.0,
-          total_deliveries: firstDriver.total_deliveries || 0,
-          status: firstDriver.status || 'approved'
-        };
-        setDriverProfile(profileData);
-        setProfileForm({
-          full_name: fallbackUser?.full_name || userName,
-          phone_number: fallbackUser?.phone_number || '',
-          vehicle_type: firstDriver.vehicle_type || 'سيارة سيدان',
-          license_plate: firstDriver.license_plate || '',
-          new_password: ''
-        });
-      }
+    if (!currentDriverId) {
+      return;
     }
 
     // Fetch platform commission percentage from admin_settings
@@ -191,23 +182,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
 
     if (currentDriverId) {
       setDriverId(currentDriverId);
-      setOneSignalRole('driver', userName, currentUserId, currentDriverId);
-      
-      // Sync session with Android Native Foreground Background Service
-      if (typeof window !== 'undefined' && window.NativeBridge) {
-        if (typeof window.NativeBridge.setUserSession === 'function') {
-          window.NativeBridge.setUserSession(
-            'driver',
-            String(currentUserId || ''),
-            String(currentDriverId),
-            import.meta.env.VITE_SUPABASE_URL,
-            import.meta.env.VITE_SUPABASE_ANON_KEY
-          );
-        }
-        if (typeof window.NativeBridge.startBackgroundService === 'function') {
-          window.NativeBridge.startBackgroundService();
-        }
-      }
+      loginOneSignalUser(currentUserId, 'driver', userName, currentDriverId);
 
       // Fetch offers
       const { data: offersData } = await supabase.from('driver_offers').select('*').eq('driver_id', currentDriverId);
@@ -226,6 +201,18 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
         .maybeSingle();
 
       if (activeOrder) {
+        const prevActive = activeRideRef.current;
+        if (prevActive && prevActive.id === activeOrder.id && prevActive.status === 'driver_offered' && activeOrder.status === 'accepted') {
+          playSuccessChime();
+          const payText = activeOrder.payment_status === 'paid' ? 'مدفوع إلكترونياً عبر بطاقة' : 'نقداً عند السائق';
+          toast.success(`🎉 تم قبول عرضك من المعتمر! (${payText})`, { duration: 7000 });
+          showExternalNotification({
+            title: '🎉 تم قبول عرضك من المعتمر!',
+            message: `وافق المعتمر على عرضك (${payText})، توجه الآن لنقطة الانطلاق!`,
+            url: '/'
+          });
+        }
+
         const newActiveRide = {
           id: activeOrder.id,
           customer_id: activeOrder.customer_id,
@@ -235,6 +222,8 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           status: activeOrder.status,
           lat: activeOrder.pickup_latitude,
           lng: activeOrder.pickup_longitude,
+          dropoffLat: activeOrder.dropoff_latitude,
+          dropoffLng: activeOrder.dropoff_longitude,
           customerName: activeOrder.users?.full_name,
           customerPhone: activeOrder.users?.phone_number,
           paymentMethod: activeOrder.payment_method || 'cash',
@@ -248,9 +237,9 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           setRejectedOrders(prev => [...prev, rejectedId]);
         } else if (activeRideRef.current && ['accepted', 'picking_up', 'in_transit'].includes(activeRideRef.current.status)) {
           const previousActiveId = activeRideRef.current.id;
-          // Only show cancellation toast if the order status in DB is actually 'cancelled'
           supabase.from('orders').select('status').eq('id', previousActiveId).maybeSingle().then(({ data: oCheck }) => {
             if (oCheck?.status === 'cancelled') {
+              playCancelChime();
               toast.error('⚠️ قام المعتمر بإلغاء المشوار.');
             }
           });
@@ -260,13 +249,34 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
         
         const { data: pendingOrders } = await supabase.from('orders')
           .select('*, users!orders_customer_id_fkey(phone_number)')
-          .in('status', ['pending', 'pending_driver_approval']);
+          .in('status', ['pending', 'pending_driver_approval'])
+          .order('created_at', { ascending: false });
         
         if (pendingOrders) {
-          const validOrders = pendingOrders.filter(o => 
-            (o.status === 'pending' && !o.driver_id) || // General pool
-            (o.status === 'pending_driver_approval' && o.driver_id === currentDriverId) // Direct to me
+          const validOrders = pendingOrders.filter(o =>
+            !dismissedOrderIdsRef.current.includes(o.id) &&
+            (
+              (o.status === 'pending' && !o.driver_id) ||
+              (o.status === 'pending_driver_approval' && o.driver_id === currentDriverId)
+            )
           );
+
+          // Alert driver cleanly on newly arrived foreground requests
+          if (hasInitializedOrdersRef.current) {
+            const newlyArrived = validOrders.filter(o => !knownOrderIdsRef.current.has(o.id));
+            if (newlyArrived.length > 0) {
+              const firstNew = newlyArrived[0];
+              if (firstNew.status === 'pending_driver_approval') {
+                playUrgentAlert();
+                toast('⭐ طلب مشوار مخصص موجه إليك مباشرة من المعتمر!', { icon: '⭐', duration: 7000 });
+              } else {
+                playNewOrderAlert();
+                toast('🔔 طلب توصيل جديد متاح بالقرب منك!', { icon: '🚗', duration: 6000 });
+              }
+            }
+          }
+          knownOrderIdsRef.current = new Set(validOrders.map(o => o.id));
+          hasInitializedOrdersRef.current = true;
 
           setRequests(validOrders.map(o => ({
             id: o.id,
@@ -278,6 +288,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
             lat: o.pickup_latitude,
             lng: o.pickup_longitude,
             isDirect: o.status === 'pending_driver_approval',
+            expectedStatus: o.status,
             customerPhone: o.users?.phone_number
           })));
         } else {
@@ -305,87 +316,47 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     }
   };
 
-  // Listen for real-time updates on orders table
+  // Visibility-Aware Foreground-Only Sync (Zero Supabase Realtime!)
   useEffect(() => {
     if (!driverId || !isOnline) return;
-    
-    // Initial fetch
-    fetchDriverData();
 
-    const subscription = supabase
-      .channel('driver_orders_channel')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'orders' },
-        (payload) => {
-          const newOrder = payload.new;
-          if (!newOrder) {
-            fetchDriverData();
-            return;
-          }
+    let timerId = null;
+    const intervalMs = activeRide?.status === 'driver_offered' ? 6000 : 10000;
 
-          // 1. New Order created or updated to pending / pending_driver_approval
-          if (payload.eventType === 'INSERT' || (payload.eventType === 'UPDATE' && (newOrder.status === 'pending' || newOrder.status === 'pending_driver_approval'))) {
-            if (newOrder.driver_id) {
-              // Dedicated / Direct offer targeted to a specific driver
-              if (newOrder.driver_id === driverId) {
-                window.NativeBridge?.markOrderAlerted?.(newOrder.id);
-                playUrgentAlert();
-                toast('⭐ طلب مشوار مخصص موجه إليك مباشرة من المعتمر!', { icon: '⭐', duration: 7000 });
-                showExternalNotification({
-                  title: '⭐ طلب مشوار خاص موجه إليك مباشرة!',
-                  message: `طلب المعتمر عرضك: من ${newOrder.pickup_address || 'الموقع الحالي'} ⬅️ إلى ${newOrder.dropoff_address || 'الوجهة'} (${newOrder.total_amount || 0} د.ج)`,
-                  url: '/'
-                });
-              } else {
-                // Targeted to someone else -> DO NOT ALERT THIS DRIVER!
-                return;
-              }
-            } else {
-              // General broadcast request open to all available drivers
-              window.NativeBridge?.markOrderAlerted?.(newOrder.id);
-              playNewOrderAlert();
-              toast('🔔 طلب توصيل جديد متاح بالقرب منك!', { icon: '🚗', duration: 6000 });
-              showExternalNotification({
-                title: '🚗 طلب توصيل جديد متاح!',
-                message: `نقطة الانطلاق: ${newOrder.pickup_address || 'موقع المعتمر'} ⬅️ الوجهة: ${newOrder.dropoff_address || 'مشوار جديد'}`,
-                url: '/'
-              });
-            }
-          }
-          // 2. Pilgrim accepted driver's offer or paid for trip
-          else if (payload.eventType === 'UPDATE' && newOrder.status === 'accepted' && newOrder.driver_id === driverId) {
-            playSuccessChime();
-            const payText = newOrder.payment_method === 'card' ? 'مدفوع إلكترونياً عبر بطاقة' : 'نقداً عند الوصول';
-            toast.success(`🎉 تم قبول عرضك من المعتمر! (${payText})`, { duration: 7000 });
-            showExternalNotification({
-              title: '🎉 تم قبول عرضك من المعتمر!',
-              message: `وافق المعتمر على عرضك (${payText})، توجه الآن لنقطة الانطلاق!`,
-              url: '/'
-            });
-          }
-          // 3. Order cancelled while assigned to this driver
-          else if (payload.eventType === 'UPDATE' && newOrder.status === 'cancelled') {
-            if (newOrder.driver_id === driverId || activeRideRef.current?.id === newOrder.id) {
-              playCancelChime();
-              toast.error('⚠️ قام المعتمر بإلغاء المشوار.', { duration: 6000 });
-              showExternalNotification({
-                title: '⚠️ تم إلغاء المشوار',
-                message: 'قام المعتمر بإلغاء طلب المشوار. يمكنك استقبال طلبات أخرى.',
-                url: '/'
-              });
-            }
-          }
-
+    const startTimer = () => {
+      if (timerId) clearInterval(timerId);
+      if (document.visibilityState !== 'visible') return;
+      timerId = setInterval(() => {
+        if (document.visibilityState === 'visible') {
           fetchDriverData();
         }
-      )
-      .subscribe();
+      }, intervalMs);
+    };
+
+    const handleResumeOrPush = () => {
+      if (document.visibilityState === 'visible') {
+        fetchDriverData();
+        startTimer();
+      } else if (timerId) {
+        clearInterval(timerId);
+        timerId = null;
+      }
+    };
+
+    fetchDriverData();
+    startTimer();
+
+    document.addEventListener('visibilitychange', handleResumeOrPush);
+    window.addEventListener('focus', handleResumeOrPush);
+    window.addEventListener('mazar:push-received', fetchDriverData);
 
     return () => {
-      supabase.removeChannel(subscription);
+      if (timerId) clearInterval(timerId);
+      document.removeEventListener('visibilitychange', handleResumeOrPush);
+      window.removeEventListener('focus', handleResumeOrPush);
+      window.removeEventListener('mazar:push-received', fetchDriverData);
     };
-  }, [driverId, isOnline]);
+  }, [driverId, isOnline, activeRide?.id, activeRide?.status]);
 
   const addOffer = async (e) => {
     e.preventDefault();
@@ -478,14 +449,14 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
   };
 
   const acceptRide = async (ride) => {
-    // إذا كان الطلب قابلاً للتفاوض أو بدون سعر مسبق، نفتح نافذة إدخال السعر أولاً ولا نطلب GPS الآن لئلا يُطلب مرتين
+    // إذا كان الطلب قابلاً للتفاوض أو بدون سعر مسبق، نفتح نافذة إدخال السعر أولاً
     if (ride.price === 'قابل للتفاوض' || !ride.price || Number(ride.price) <= 0) {
       setPricePrompt(ride);
       setNewOfferPrice('');
       return;
     }
 
-    // الطلب محدد السعر مسبقاً (باقة أو عرض ثابت)، يتم تحديد الموقع والقبول مباشرة
+    // الطلب محدد السعر مسبقاً (باقة أو عرض ثابت) -> نضع الحالة driver_offered ليختار المعتمر (نقداً أو Chargily)
     toast.loading('جاري قبول الطلب وتحديد موقعك...', { id: 'accept' });
 
     let driverGps = myDriverCoords;
@@ -497,8 +468,8 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       }
     } catch (e) {}
 
-    // حفظ موقع السائق في قاعدة البيانات فور القبول
     if (driverId && driverGps) {
+      lastGpsUploadRef.current = Date.now();
       await supabase.from('drivers').update({
         current_latitude: driverGps[0],
         current_longitude: driverGps[1],
@@ -506,26 +477,33 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       }).eq('id', driverId);
     }
 
-    const { error } = await supabase.from('orders').update({ 
-      driver_id: driverId, 
-      status: 'accepted' 
-    }).eq('id', ride.id);
+    const expectedStatus = ride.expectedStatus || (ride.isDirect ? 'pending_driver_approval' : 'pending');
+    const { data: updatedRows, error } = await supabase
+      .from('orders')
+      .update({
+        driver_id: driverId,
+        status: 'driver_offered',
+        total_amount: parseFloat(ride.price)
+      })
+      .eq('id', ride.id)
+      .eq('status', expectedStatus)
+      .select();
 
     if (error) {
       toast.error('خطأ من قاعدة البيانات: ' + error.message, { id: 'accept' });
+    } else if (!updatedRows || updatedRows.length === 0) {
+      toast.error('عذراً، تم أخذ هذا الطلب أو إلغاؤه للتو.', { id: 'accept' });
+      fetchDriverData();
     } else {
-      toast.success('تم قبول الطلب وتحديد موقعك بنجاح! انطلق نحو العميل.', { id: 'accept' });
-      
-      // Notify customer of direct ride acceptance
+      toast.success('تم قبول الطلب! في انتظار اختيار المعتمر لطريقة الدفع (كاش أو شارجيلي).', { id: 'accept' });
       if (ride.customer_id) {
         sendPushNotification({
-          title: '🎉 تم قبول طلبك! السائق في طريقه إليك 🚗',
-          message: `وافق الكابتن ${userName || 'السائق'} على طلبك وهو في طريقه إلى موقعك الآن.`,
+          title: '✅ قبل السائق طلبك!',
+          message: `وافق الكابتن ${userName || 'السائق'} على رحلتك (${ride.price} د.ج). اختر الدفع نقداً أو عبر شارجيلي لتأكيد الانطلاق!`,
           targetUserId: ride.customer_id,
           targetUrl: '/'
         }).catch(console.error);
       }
-      
       fetchDriverData();
     }
   };
@@ -535,7 +513,6 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     if (newOfferPrice && !isNaN(newOfferPrice) && Number(newOfferPrice) > 0) {
       toast.loading('جاري إرسال العرض وتحديد موقعك...', { id: 'offer' });
 
-      // تحديد موقع السائق بدقة فور إرسال العرض وقبول الطلب
       let driverGps = myDriverCoords;
       try {
         const fresh = await getReliablePosition();
@@ -546,6 +523,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       } catch (err) {}
 
       if (driverId && driverGps) {
+        lastGpsUploadRef.current = Date.now();
         await supabase.from('drivers').update({
           current_latitude: driverGps[0],
           current_longitude: driverGps[1],
@@ -553,18 +531,26 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
         }).eq('id', driverId);
       }
 
-      const { error } = await supabase.from('orders').update({ 
-        driver_id: driverId, 
-        status: 'driver_offered', 
-        total_amount: parseFloat(newOfferPrice) 
-      }).eq('id', pricePrompt.id);
-      
+      const expectedStatus = pricePrompt.expectedStatus || (pricePrompt.isDirect ? 'pending_driver_approval' : 'pending');
+      const { data: updatedRows, error } = await supabase
+        .from('orders')
+        .update({
+          driver_id: driverId,
+          status: 'driver_offered',
+          total_amount: parseFloat(newOfferPrice)
+        })
+        .eq('id', pricePrompt.id)
+        .eq('status', expectedStatus)
+        .select();
+
       if (error) {
         toast.error('خطأ من قاعدة البيانات: ' + error.message, { id: 'offer' });
+      } else if (!updatedRows || updatedRows.length === 0) {
+        toast.error('عذراً، تم أخذ هذا الطلب من سائق آخر أو إلغاؤه.', { id: 'offer' });
+        setPricePrompt(null);
+        fetchDriverData();
       } else {
         toast.success('تم إرسال عرضك وتحديد موقعك بنجاح! في انتظار موافقة المعتمر.', { id: 'offer' });
-        
-        // Notify customer of new price offer (with fallback if customer_id wasn't in object)
         const targetCustomerId = pricePrompt.customer_id;
         if (targetCustomerId) {
           sendPushNotification({
@@ -573,20 +559,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
             targetUserId: targetCustomerId,
             targetUrl: '/'
           }).catch(console.error);
-        } else {
-          // Fallback fetch customer_id from database
-          supabase.from('orders').select('customer_id').eq('id', pricePrompt.id).maybeSingle().then(({ data: oData }) => {
-            if (oData?.customer_id) {
-              sendPushNotification({
-                title: '🚗 وصلك عرض سعر جديد لمشوارك!',
-                message: `قدم الكابتن ${userName || 'السائق'} عرضاً بقيمة ${newOfferPrice} د.ج لرحلتك`,
-                targetUserId: oData.customer_id,
-                targetUrl: '/'
-              }).catch(console.error);
-            }
-          });
         }
-
         setPricePrompt(null);
         setNewOfferPrice('');
         fetchDriverData();
@@ -619,28 +592,25 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     }
   };
 
-  const rejectRideRequest = async (id, customerId = null) => {
+  const rejectRideRequest = async (id, customerId = null, isDirect = false) => {
+    if (!isDirect) {
+      // Hide public pool request locally without cancelling it for other drivers
+      setDismissedOrderIds(prev => [...prev, id]);
+      setRequests(prev => prev.filter(r => r.id !== id));
+      toast('تم إخفاء الطلب من قائمتك');
+      return;
+    }
+
     await supabase.from('orders').update({ status: 'cancelled' }).eq('id', id);
     fetchDriverData();
-    toast.error('تم إلغاء الطلب');
+    toast.error('تم الاعتذار عن الطلب المباشر');
     if (customerId) {
       sendPushNotification({
-        title: 'تم إلغاء الطلب ⚠️',
+        title: 'تم الاعتذار عن الطلب ⚠️',
         message: 'عذراً، اعتذر السائق عن تلبية هذا المشوار. يمكنك طلب سائق آخر متاح.',
         targetUserId: customerId,
         targetUrl: '/'
       }).catch(console.error);
-    } else {
-      supabase.from('orders').select('customer_id').eq('id', id).maybeSingle().then(({ data: oData }) => {
-        if (oData?.customer_id) {
-          sendPushNotification({
-            title: 'تم إلغاء الطلب ⚠️',
-            message: 'عذراً، اعتذر السائق عن تلبية هذا المشوار. يمكنك طلب سائق آخر متاح.',
-            targetUserId: oData.customer_id,
-            targetUrl: '/'
-          }).catch(console.error);
-        }
-      });
     }
   };
 
@@ -678,6 +648,13 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           targetUrl: '/'
         }).catch(console.error);
       }
+      sendPushNotification({
+        title: '🚀 بدأت رحلة جديدة - متابعة مباشرة',
+        message: `انطلق السائق ${userName || ''} مع المعتمر ${activeRide.customerName || ''} نحو ${activeRide.dropoff}.`,
+        targetRole: 'admin',
+        targetUrl: '/',
+        data: { orderId: activeRide.id, type: 'trip_started' }
+      }).catch(() => {});
       fetchDriverData();
     } else {
       toast.error('حدث خطأ: ' + error.message, { id: 'status-update' });
@@ -685,11 +662,41 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
   };
 
   const cancelActiveRide = async () => {
-    if (!activeRide || !window.confirm('هل أنت متأكد من إلغاء هذا المشوار؟')) return;
+    if (!activeRide) return;
+    const isWithdrawingOffer = activeRide.status === 'driver_offered';
+    const confirmMsg = isWithdrawingOffer
+      ? 'هل تريد سحب عرض السعر وإرجاع الطلب للسائقين الآخرين؟'
+      : 'هل أنت متأكد من إلغاء هذا المشوار؟';
+    if (!window.confirm(confirmMsg)) return;
+
     const cancellingId = activeRide.id;
     const customerId = activeRide.customer_id;
     activeRideRef.current = null;
     setActiveRide(null);
+
+    if (isWithdrawingOffer) {
+      toast.loading('جاري سحب العرض...', { id: 'cancel-ride' });
+      const { error } = await supabase.from('orders').update({
+        status: 'pending',
+        driver_id: null,
+        total_amount: 0
+      }).eq('id', cancellingId);
+      if (!error) {
+        toast.success('تم سحب العرض وإتاحة الطلب لسائقين آخرين', { id: 'cancel-ride' });
+        if (customerId) {
+          sendPushNotification({
+            title: 'تحديث حول طلبك',
+            message: 'سحب السائق عرضه، طلبك لا يزال متاحاً لاستقبال عروض سائقين آخرين.',
+            targetUserId: customerId,
+            targetUrl: '/'
+          }).catch(console.error);
+        }
+        fetchDriverData();
+      } else {
+        toast.error('خطأ: ' + error.message, { id: 'cancel-ride' });
+      }
+      return;
+    }
 
     toast.loading('جاري إلغاء الرحلة...', { id: 'cancel-ride' });
     const { error } = await supabase.from('orders').update({ status: 'cancelled' }).eq('id', cancellingId);
@@ -713,7 +720,6 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     if (activeRide) {
       const finishedId = activeRide.id;
       const customerId = activeRide.customer_id;
-      // Clear active ride references immediately so fetchDriverData never treats this as a cancellation
       activeRideRef.current = null;
       setActiveRide(null);
 
@@ -721,6 +727,12 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
         status: 'delivered',
         payment_status: 'paid'
       }).eq('id', finishedId);
+
+      if (driverId) {
+        await supabase.from('drivers').update({
+          total_deliveries: (driverProfile.total_deliveries || 0) + 1
+        }).eq('id', driverId);
+      }
 
       if (customerId) {
         sendPushNotification({
@@ -732,7 +744,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       }
     }
     toast.success('تم إنهاء الرحلة بنجاح. تم تسجيل الأرباح في محفظتك 💰');
-    fetchDriverData(); // Refresh stats & wallet
+    fetchDriverData();
   };
 
   const handleWalletClick = () => {
@@ -810,16 +822,21 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     }
   };
 
-  if (driverStatus === 'pending') {
+  if (driverStatus === 'pending' || driverStatus === 'rejected') {
+    const isRejected = driverStatus === 'rejected';
     return (
       <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4 font-sans" dir="rtl">
         <div className="bg-white max-w-md w-full rounded-3xl shadow-xl p-8 text-center">
-          <div className="w-24 h-24 bg-orange-100 text-orange-500 rounded-full flex items-center justify-center mx-auto mb-6">
+          <div className={`w-24 h-24 rounded-full flex items-center justify-center mx-auto mb-6 ${isRejected ? 'bg-red-100 text-red-500' : 'bg-orange-100 text-orange-500'}`}>
             <Car size={48} />
           </div>
-          <h2 className="text-2xl font-black text-gray-800 mb-4">حسابك قيد المراجعة</h2>
+          <h2 className="text-2xl font-black text-gray-800 mb-4">
+            {isRejected ? 'تم رفض طلب الانضمام' : 'حسابك قيد المراجعة'}
+          </h2>
           <p className="text-gray-500 mb-8 leading-relaxed">
-            مرحباً بك في مزار سائق! فريق الإدارة يقوم حالياً بمراجعة طلب انضمامك. ستتمكن من الدخول للوحة التحكم واستقبال الطلبات فور الموافقة على حسابك.
+            {isRejected
+              ? 'عذراً، لم يتم اعتماد طلب انضمامك كسائق حالياً. يمكنك التواصل مع إدارة مزار للمزيد من التفاصيل.'
+              : 'مرحباً بك في مزار سائق! فريق الإدارة يقوم حالياً بمراجعة طلب انضمامك. ستتمكن من الدخول للوحة التحكم واستقبال الطلبات فور الموافقة على حسابك.'}
           </p>
           <button onClick={onLogout} className="w-full bg-gray-900 text-white font-bold py-4 rounded-xl hover:bg-black transition">
             تسجيل الخروج
@@ -920,13 +937,13 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
               <Volume2 size={16} /> فحص جرس التنبيه
             </button>
             <div className="flex items-center gap-2 bg-white p-1 rounded-full shadow-sm border border-gray-100">
-              <span className={`text-sm font-bold px-4 py-2 rounded-full transition cursor-pointer ${!isOnline ? 'bg-gray-100 text-gray-800 shadow-inner' : 'text-gray-400 hover:text-gray-600'}`} onClick={() => setIsOnline(false)}>غير متصل</span>
-              <span className={`text-sm font-bold px-4 py-2 rounded-full transition cursor-pointer ${isOnline ? 'bg-green-500 text-white shadow-md' : 'text-gray-400 hover:text-gray-600'}`} onClick={() => setIsOnline(true)}>متصل للطلبات</span>
+              <span className={`text-sm font-bold px-4 py-2 rounded-full transition cursor-pointer ${!isOnline ? 'bg-gray-100 text-gray-800 shadow-inner' : 'text-gray-400 hover:text-gray-600'}`} onClick={() => handleToggleOnline(false)}>غير متصل</span>
+              <span className={`text-sm font-bold px-4 py-2 rounded-full transition cursor-pointer ${isOnline ? 'bg-green-500 text-white shadow-md' : 'text-gray-400 hover:text-gray-600'}`} onClick={() => handleToggleOnline(true)}>متصل للطلبات</span>
             </div>
           </div>
         </div>
 
-        {/* Background Notifications & OEM Battery Optimization Card */}
+        {/* Instant Push Notifications & OEM Battery Optimization Card */}
         <div className="bg-gradient-to-r from-orange-500/10 via-amber-500/10 to-emerald-500/10 border border-orange-500/20 rounded-2xl p-4 mb-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-sm">
           <div className="flex items-center gap-3">
             <span className="relative flex h-3.5 w-3.5">
@@ -935,11 +952,11 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
             </span>
             <div>
               <div className="flex items-center gap-2">
-                <span className="font-black text-xs text-gray-800">خدمة التنبيهات الأصلية في الخلفية:</span>
-                <span className="bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2 py-0.5 rounded-full">🟢 متصلة ونشطة</span>
+                <span className="font-black text-xs text-gray-800">إشعارات الدفع الفوري (OneSignal + FCM):</span>
+                <span className="bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2 py-0.5 rounded-full">🟢 متصلة بدون استنزاف للبطارية</span>
               </div>
               <p className="text-[11px] text-gray-500 mt-0.5">
-                تطبيق مزار يستقبل الطلبات ويرن بجرس قوي حتى أثناء إغلاق الشاشة أو استخدام خرائط جوجل
+                يصلك تنبيه فوري بالصوت والاهتزاز فور وصول أي طلب جديد أو قبول من المعتمر حتى عند إغلاق التطبيق
               </p>
             </div>
           </div>
@@ -1213,7 +1230,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
             </div>
             <h2 className="text-2xl font-black text-gray-800 mb-3">أنت غير متصل حالياً</h2>
             <p className="text-gray-500 mb-8 max-w-sm mx-auto">قم بتغيير حالتك إلى "متصل للطلبات" من الأعلى لتبدأ باستقبال طلبات التوصيل الجديدة.</p>
-            <button onClick={() => setIsOnline(true)} className="bg-green-500 text-white px-10 py-4 rounded-full font-bold shadow-md hover:shadow-lg hover:-translate-y-1 transition text-lg">
+            <button onClick={() => handleToggleOnline(true)} className="bg-green-500 text-white px-10 py-4 rounded-full font-bold shadow-md hover:shadow-lg hover:-translate-y-1 transition text-lg">
               اتصل الآن لاستقبال الطلبات
             </button>
           </div>
@@ -1238,17 +1255,23 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
               pickupAddress={activeRide.pickup} 
               dropoffAddress={activeRide.dropoff} 
               pickupCoords={activeRide.lat && activeRide.lng ? [activeRide.lat, activeRide.lng] : null}
+              dropoffCoords={activeRide.dropoffLat && activeRide.dropoffLng ? [activeRide.dropoffLat, activeRide.dropoffLng] : null}
               driverCoords={myDriverCoords}
+              rideStatus={activeRide.status}
               height="360px"
               className="mb-6"
             />
 
-            {/* Payment Method Details */}
-            <div className={`p-4 rounded-2xl flex items-center justify-between mb-6 ${activeRide.paymentMethod === 'card' ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-amber-50 text-amber-800 border border-amber-200'}`}>
+            {/* Payment Method Details (Strict paymentStatus check) */}
+            <div className={`p-4 rounded-2xl flex items-center justify-between mb-6 ${(activeRide.paymentMethod === 'card' && activeRide.paymentStatus === 'paid') ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-amber-50 text-amber-800 border border-amber-200'}`}>
               <div className="flex items-center gap-2 font-bold text-sm">
                 <Wallet size={18} />
                 <span>
-                  {activeRide.paymentMethod === 'card' ? 'طريقة الدفع: إلكتروني (تم الدفع مسبقاً عبر Chargily)' : 'طريقة الدفع: نقداً عند الوصول (يُرجى تحصيل المبلغ من العميل)'}
+                  {(activeRide.paymentMethod === 'card' && activeRide.paymentStatus === 'paid')
+                    ? 'طريقة الدفع: إلكتروني (تم الدفع مسبقاً عبر Chargily ✅)'
+                    : activeRide.status === 'driver_offered'
+                    ? 'بانتظار اختيار المعتمر للدفع (نقداً أو عبر Chargily)'
+                    : 'طريقة الدفع: نقداً عند الوصول (يُرجى تحصيل المبلغ من العميل)'}
                 </span>
               </div>
               <span className="font-black text-base">{activeRide.price} د.ج</span>
@@ -1334,9 +1357,18 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           </div>
         ) : (
           <div className="space-y-6">
-            <h2 className="font-black text-gray-800 text-xl flex items-center gap-2">
-              الطلبات المتاحة حولك <span className="bg-orange-100 text-orange-600 px-3 py-1 rounded-full text-sm">{requests.length}</span>
-            </h2>
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <h2 className="font-black text-gray-800 text-xl flex items-center gap-2">
+                الطلبات المتاحة حولك <span className="bg-orange-100 text-orange-600 px-3 py-1 rounded-full text-sm">{requests.length}</span>
+              </h2>
+              <button
+                type="button"
+                onClick={fetchDriverData}
+                className="flex items-center gap-1.5 bg-white hover:bg-orange-50 text-orange-600 border border-orange-200 px-4 py-2 rounded-xl text-xs font-black transition shadow-xs"
+              >
+                <RefreshCw size={14} /> تحديث الطلبات
+              </button>
+            </div>
             
             {requests.length === 0 ? (
               <div className="bg-white p-12 rounded-3xl text-center text-gray-400 border border-gray-100 border-dashed">
@@ -1378,7 +1410,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
                       )}
                     </div>
                     <div className="flex gap-3 mt-auto">
-                      <button onClick={() => rejectRideRequest(req.id, req.customer_id)} className="bg-gray-50 p-4 rounded-2xl text-gray-400 hover:bg-red-50 hover:text-red-500 transition" title="رفض الطلب">
+                      <button onClick={() => rejectRideRequest(req.id, req.customer_id, req.isDirect)} className="bg-gray-50 p-4 rounded-2xl text-gray-400 hover:bg-red-50 hover:text-red-500 transition" title={req.isDirect ? 'اعتذار عن الطلب' : 'إخفاء الطلب'}>
                         <CloseIcon size={24} />
                       </button>
                       <button onClick={() => acceptRide(req)} className="flex-1 bg-gray-900 text-white font-black px-6 py-4 rounded-2xl hover:bg-black hover:shadow-lg transition flex items-center justify-center gap-2 text-lg">

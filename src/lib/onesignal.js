@@ -1,14 +1,26 @@
-// OneSignal Web & Mobile Push Integration for Mazar App
-// Architectural Standard: Key Separation & Zero Trust
+// OneSignal Web & Android Native Push Integration for Mazar App
+// Architecture: Zero-Click Server-Side Registration + Strict Secret Isolation (No Client REST Keys)
 import { supabase } from './supabase';
 
 export const ONESIGNAL_APP_ID = import.meta.env.VITE_ONESIGNAL_APP_ID || 'a6871e60-16a7-424e-a111-f6a2ee2a5f78';
 
+let webInitRequested = false;
+let foregroundListenerBound = false;
+
+export function isNativePlatform() {
+  if (typeof window === 'undefined') return false;
+  return !!(window.Capacitor?.isNativePlatform?.() || window.NativeBridge);
+}
+
 /**
- * 1. Initialize OneSignal SDK (Web & Capacitor WebView)
+ * 1. Initialize OneSignal Web SDK (for Web/PWA browsers)
+ * On Native Android APK, MainActivity.java handles native OneSignal SDK init.
  */
 export async function initOneSignal() {
   if (typeof window === 'undefined') return;
+  if (isNativePlatform()) return;
+  if (webInitRequested) return;
+  webInitRequested = true;
 
   if (!window.OneSignalDeferred) {
     window.OneSignalDeferred = [];
@@ -28,96 +40,208 @@ export async function initOneSignal() {
         appId: ONESIGNAL_APP_ID,
         serviceWorkerParam: { scope: '/' },
         serviceWorkerPath: '/sw.js',
-        notifyButton: {
-          enable: false,
-        },
+        notifyButton: { enable: false },
         allowLocalhostAsSecureOrigin: true,
       });
-      console.log('✅ OneSignal initialized successfully with App ID:', ONESIGNAL_APP_ID);
+
+      if (!foregroundListenerBound && OneSignal?.Notifications?.addEventListener) {
+        foregroundListenerBound = true;
+        OneSignal.Notifications.addEventListener('foregroundWillDisplay', (event) => {
+          try {
+            window.dispatchEvent(new CustomEvent('mazar:push-received', { detail: event?.notification || {} }));
+          } catch (_) {}
+        });
+        OneSignal.Notifications.addEventListener('click', (event) => {
+          try {
+            window.dispatchEvent(new CustomEvent('mazar:push-received', { detail: event?.notification || {} }));
+          } catch (_) {}
+        });
+      }
     } catch (err) {
-      console.warn('OneSignal init warning:', err);
+      console.warn('OneSignal web init warning:', err);
     }
   });
 }
 
 /**
- * 2. Identity & Subscription Lifecycle:
- * Login user using external_id (Database UUID).
+ * Poll native Android bridge / OneSignal SDK briefly for FCM token
  */
-export async function loginOneSignal(userId, role, userName, driverId = null) {
-  if (typeof window === 'undefined') return;
-
-  window.OneSignalDeferred = window.OneSignalDeferred || [];
-  window.OneSignalDeferred.push(async function (OneSignal) {
+async function waitForFcmToken(maxAttempts = 8, delayMs = 1000) {
+  for (let i = 0; i < maxAttempts; i++) {
     try {
-      if (userId && OneSignal.login) {
-        await OneSignal.login(String(userId));
-        console.log('🔒 OneSignal logged in with external_id:', userId);
+      const bridgeToken =
+        window.NativeBridge?.getFcmToken?.() ||
+        localStorage.getItem('fcm_token') ||
+        localStorage.getItem('onesignal_fcm_token');
+      if (bridgeToken && bridgeToken.length > 20) {
+        return bridgeToken;
       }
-      if (OneSignal.User) {
-        if (role) await OneSignal.User.addTag('role', role);
-        if (userName) await OneSignal.User.addTag('name', userName);
-        if (userId) await OneSignal.User.addTag('user_id', String(userId));
-        if (driverId) await OneSignal.User.addTag('driver_id', String(driverId));
+
+      const subId = window.NativeBridge?.getOneSignalSubscriptionId?.();
+      if (subId && subId.length > 10) {
+        localStorage.setItem('onesignal_subscription_id', subId);
       }
-    } catch (e) {
-      console.warn('OneSignal login error:', e);
-    }
-  });
+    } catch (_) {}
+
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+  return null;
 }
 
 /**
- * 3. Identity Lifecycle:
- * Logout user from OneSignal on app logout.
+ * 2. Zero-Click Silent Device & Identity Registration
+ */
+export async function loginOneSignalUser(userId, role = null, userName = null, driverId = null) {
+  if (typeof window === 'undefined') return;
+  const cleanId = String(userId || '').trim();
+  const cleanRole = String(role || 'pilgrim').trim();
+  const cleanDriverId = driverId ? String(driverId).trim() : '';
+
+  if (!cleanId && !cleanRole) return;
+
+  const sessionKey = `os_login_${cleanId}_${cleanRole}_${cleanDriverId}`;
+  if (sessionStorage.getItem(sessionKey) === 'done') {
+    return;
+  }
+
+  try {
+    if (isNativePlatform()) {
+      try {
+        window.NativeBridge?.requestPushPermissionNative?.();
+      } catch (_) {}
+
+      if (cleanId) {
+        try {
+          window.NativeBridge?.loginOneSignalNative?.(cleanId, cleanRole, cleanDriverId);
+          localStorage.setItem('onesignal_external_id', cleanId);
+        } catch (e) {
+          console.warn('Native OneSignal login warning:', e);
+        }
+
+        // Silent Server-Side Device Registration Bridge if FCM token is available
+        const fcmToken = await waitForFcmToken(5, 800);
+        if (fcmToken) {
+          const syncKey = `os_synced_${cleanId}_${cleanRole}_${cleanDriverId}_${fcmToken.slice(-10)}`;
+          if (sessionStorage.getItem(syncKey) !== 'true') {
+            const { data } = await supabase.functions.invoke('send-push', {
+              body: {
+                action: 'register_device',
+                userId: cleanId,
+                role: cleanRole,
+                driverId: cleanDriverId || null,
+                fcmToken: fcmToken.trim(),
+              },
+            });
+            if (data?.pushId) {
+              localStorage.setItem('mazar_verified_push_id', data.pushId);
+              localStorage.setItem('onesignal_subscription_id', data.pushId);
+              sessionStorage.setItem(syncKey, 'true');
+            }
+          }
+        }
+      }
+      sessionStorage.setItem(sessionKey, 'done');
+      return;
+    }
+
+    // Web / PWA path
+    await initOneSignal();
+    window.OneSignalDeferred = window.OneSignalDeferred || [];
+    window.OneSignalDeferred.push(async function (OneSignal) {
+      try {
+        if (cleanId && typeof OneSignal?.login === 'function') {
+          await OneSignal.login(cleanId);
+          localStorage.setItem('onesignal_external_id', cleanId);
+        }
+        if (OneSignal?.User?.addTag) {
+          if (cleanRole) await OneSignal.User.addTag('role', cleanRole);
+          if (userName) await OneSignal.User.addTag('name', String(userName));
+          if (cleanId) await OneSignal.User.addTag('user_id', cleanId);
+          if (cleanDriverId) await OneSignal.User.addTag('driver_id', cleanDriverId);
+        }
+        sessionStorage.setItem(sessionKey, 'done');
+      } catch (e) {
+        console.warn('OneSignal web login warning:', e);
+      }
+    });
+  } catch (error) {
+    console.warn('Silent OneSignal login error:', error);
+  }
+}
+
+export const loginOneSignal = loginOneSignalUser;
+
+export function setOneSignalRole(role, userName, userId = null, driverId = null) {
+  return loginOneSignalUser(userId, role, userName, driverId);
+}
+
+/**
+ * 3. Clean OneSignal Identity on Logout
  */
 export async function logoutOneSignal() {
   if (typeof window === 'undefined') return;
 
+  try {
+    localStorage.removeItem('onesignal_external_id');
+    localStorage.removeItem('mazar_verified_push_id');
+    Object.keys(sessionStorage).forEach((k) => {
+      if (k.startsWith('os_login_') || k.startsWith('os_synced_')) {
+        sessionStorage.removeItem(k);
+      }
+    });
+  } catch (_) {}
+
+  if (isNativePlatform()) {
+    try {
+      window.NativeBridge?.logoutOneSignalNative?.();
+    } catch (_) {}
+    return;
+  }
+
   window.OneSignalDeferred = window.OneSignalDeferred || [];
   window.OneSignalDeferred.push(async function (OneSignal) {
     try {
-      if (OneSignal.logout) {
+      if (typeof OneSignal?.logout === 'function') {
         await OneSignal.logout();
-        console.log('🔓 OneSignal logged out');
       }
     } catch (e) {
-      console.warn('OneSignal logout error:', e);
+      console.warn('OneSignal logout warning:', e);
     }
   });
 }
 
 /**
- * Tag the user by their role ('driver' or 'pilgrim') - backward compatibility
- */
-export function setOneSignalRole(role, userName, userId = null, driverId = null) {
-  loginOneSignal(userId, role, userName, driverId);
-}
-
-/**
- * 4. Request notification permission (Android 13+ / Browser)
+ * 4. Request Notification Permission (Android 13+ / Browser)
  */
 export async function requestNotificationPermission() {
   if (typeof window === 'undefined') return false;
 
-  // Request browser permission directly
+  if (isNativePlatform()) {
+    try {
+      window.NativeBridge?.requestPushPermissionNative?.();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   if ('Notification' in window && Notification.permission !== 'granted') {
     try {
       await Notification.requestPermission();
-    } catch (e) {}
+    } catch (_) {}
   }
 
   return new Promise((resolve) => {
     window.OneSignalDeferred = window.OneSignalDeferred || [];
     window.OneSignalDeferred.push(async function (OneSignal) {
       try {
-        if (OneSignal.Notifications) {
+        if (OneSignal?.Notifications?.requestPermission) {
           const permission = await OneSignal.Notifications.requestPermission();
-          resolve(permission);
+          resolve(!!permission);
         } else {
           resolve(true);
         }
-      } catch (e) {
-        console.warn('Error requesting OneSignal permission:', e);
+      } catch (_) {
         resolve(false);
       }
     });
@@ -125,170 +249,98 @@ export async function requestNotificationPermission() {
 }
 
 /**
- * 5. Show External / System Notification (Instant Device Delivery):
- * - Native Android Status Bar via NativeBridge (when inside Capacitor APK)
- * - ServiceWorker showNotification / Web Notification (when inside Browser/PWA)
- * - Hardware Vibration & Audio Chime
+ * 5. Local System Notification Display (when app is open/foregrounded)
  */
 export async function showExternalNotification({
   title = 'مزار - إشعار جديد 🚗',
   message = 'لديك تحديث جديد في التطبيق',
   url = '/',
-  icon = '/icon.svg'
+  icon = '/icon.svg',
 }) {
   if (typeof window === 'undefined') return false;
 
-  console.log('📣 [External Notification]', title, message);
-
-  // A. Native Android Bridge (Status Bar & System Drawer in APK)
   if (window.NativeBridge && typeof window.NativeBridge.showNotification === 'function') {
     try {
       window.NativeBridge.showNotification(title, message, url);
-      console.log('✅ Displayed natively via Android Status Bar');
       return true;
     } catch (e) {
       console.warn('NativeBridge showNotification error:', e);
     }
   }
 
-  // B. Hardware Vibration
   if ('vibrate' in navigator) {
     try {
       navigator.vibrate([200, 100, 200, 100, 200]);
-    } catch (e) {}
+    } catch (_) {}
   }
 
-  // C. Browser / PWA Service Worker Notification
-  if ('serviceWorker' in navigator && 'Notification' in window) {
-    if (Notification.permission === 'granted') {
-      try {
-        const reg = await navigator.serviceWorker.getRegistration();
-        if (reg && reg.showNotification) {
-          await reg.showNotification(title, {
-            body: message,
-            icon: icon,
-            badge: icon,
-            tag: 'mazar-alert-' + Date.now(),
-            renotify: true,
-            requireInteraction: true,
-            vibrate: [200, 100, 200, 100, 200],
-            data: { url }
-          });
-          return true;
-        }
-      } catch (swErr) {
-        console.warn('ServiceWorker showNotification error:', swErr);
-      }
-
-      try {
-        new Notification(title, {
+  if ('serviceWorker' in navigator && 'Notification' in window && Notification.permission === 'granted') {
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg && reg.showNotification) {
+        await reg.showNotification(title, {
           body: message,
-          icon: icon
+          icon,
+          badge: icon,
+          tag: 'mazar-alert-' + Date.now(),
+          renotify: true,
+          vibrate: [200, 100, 200, 100, 200],
+          data: { url },
         });
         return true;
-      } catch (domErr) {
-        console.warn('HTML5 Notification constructor error:', domErr);
       }
-    } else if (Notification.permission !== 'denied') {
-      try {
-        const perm = await Notification.requestPermission();
-        if (perm === 'granted') {
-          return showExternalNotification({ title, message, url, icon });
-        }
-      } catch (permErr) {}
-    }
+    } catch (_) {}
+
+    try {
+      new Notification(title, { body: message, icon });
+      return true;
+    } catch (_) {}
   }
 
   return false;
 }
 
 /**
- * 6. Remote Push Notification Dispatcher (Server-to-Device):
- * Sends push to targeted users or roles (Driver, Pilgrim, Admin).
- * Fallback to direct OneSignal REST API if Edge Function is 404 or unconfigured.
+ * 6. Server-to-Device Push Dispatcher (Strictly via Supabase Edge Function `send-push`)
+ * Zero client-side OneSignal REST API calls!
  */
-export async function sendPushNotification({ 
-  title, 
-  message, 
-  targetRole = null, 
-  targetUserId = null, 
+export async function sendPushNotification({
+  title,
+  message,
+  targetRole = null,
+  targetUserId = null,
+  userIds = null,
   targetDriverId = null,
+  broadcastAll = false,
   targetUrl = '/',
-  data = {}
+  data = {},
 }) {
-  const restApiKey = import.meta.env.VITE_ONESIGNAL_REST_API_KEY || '';
+  // Enforce strict isolation: never fall back to role broadcast when targeting a specific user or driver
+  const hasSpecificTarget = !!(targetUserId || (Array.isArray(userIds) && userIds.length > 0) || targetDriverId);
 
-  // 1. Try Supabase Edge Function first
   try {
-    const { data: responseData, error } = await supabase.functions.invoke('onesignal-notify', {
+    const { data: responseData, error } = await supabase.functions.invoke('send-push', {
       body: {
         title,
         message,
-        targetRole,
-        targetUserId,
-        targetDriverId,
-        targetUrl,
-        data
-      }
+        targetUserId: targetUserId ? String(targetUserId).trim() : null,
+        userIds: Array.isArray(userIds) ? userIds.map((id) => String(id).trim()).filter(Boolean) : null,
+        targetDriverId: targetDriverId ? String(targetDriverId).trim() : null,
+        targetRole: hasSpecificTarget ? null : targetRole,
+        broadcastAll: !!broadcastAll,
+        targetUrl: targetUrl || '/',
+        data: data || {},
+      },
     });
 
-    if (!error && responseData && !responseData.error) {
-      return responseData;
+    if (error) {
+      console.warn('send-push invoke error:', error);
+      return { error };
     }
+
+    return responseData;
   } catch (err) {
-    console.warn('Edge function invoke skipped, attempting direct OneSignal fallback');
+    console.error('send-push failed:', err);
+    return { error: err };
   }
-
-  // 2. Direct OneSignal REST API Fallback
-  if (restApiKey && ONESIGNAL_APP_ID) {
-    try {
-      const payload = {
-        app_id: ONESIGNAL_APP_ID,
-        headings: {
-          ar: title || 'مزار - إشعار جديد 🚗',
-          en: title || 'Mazar Notification'
-        },
-        contents: {
-          ar: message || 'لديك إشعار جديد في تطبيق مزار',
-          en: message || 'You have a new update in Mazar App'
-        },
-        url: targetUrl,
-        data: data,
-        android_channel_id: 'default_notification_channel',
-        priority: 10,
-        android_accent_color: 'FFE65100',
-        android_visibility: 1
-      };
-
-      if (targetDriverId) {
-        // Target dedicated driver by driver_id tag
-        payload.filters = [{ field: 'tag', key: 'driver_id', relation: '=', value: String(targetDriverId) }];
-      } else if (targetUserId) {
-        // Target specific user by user_id tag or external_id alias
-        payload.filters = [{ field: 'tag', key: 'user_id', relation: '=', value: String(targetUserId) }];
-      } else if (targetRole) {
-        payload.filters = [{ field: 'tag', key: 'role', relation: '=', value: String(targetRole) }];
-      } else {
-        payload.included_segments = ['Total Subscriptions'];
-      }
-
-      const res = await fetch('https://onesignal.com/api/v1/notifications', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Key ${restApiKey}`
-        },
-        body: JSON.stringify(payload)
-      });
-
-      const resData = await res.json();
-      console.log('✅ Direct OneSignal dispatch response:', resData);
-      return resData;
-    } catch (directErr) {
-      console.error('Direct OneSignal dispatch failed:', directErr);
-      return { error: directErr };
-    }
-  }
-
-  return { error: 'No notification dispatcher available' };
 }

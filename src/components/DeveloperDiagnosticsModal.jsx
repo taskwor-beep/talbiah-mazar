@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { X, ShieldAlert, Bell, CheckCircle2, RefreshCw, Cpu, Smartphone, Lock } from 'lucide-react';
+import React, { useState } from 'react';
+import { X, ShieldAlert, Bell, CheckCircle2, RefreshCw, Smartphone, Lock, Wifi } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { ONESIGNAL_APP_ID, sendPushNotification, requestNotificationPermission } from '../lib/onesignal';
 
@@ -7,21 +7,42 @@ import { ONESIGNAL_APP_ID, sendPushNotification, requestNotificationPermission }
 const AUTHORIZED_DEVELOPER_EMAIL = 'madaniameur26@gmail.com';
 
 export default function DeveloperDiagnosticsModal({ isOpen, onClose, currentUserEmail, userId, userRole }) {
-  // Principle 5: Enforce zero-leakage security. Non-developers receive null immediately!
-  if (!isOpen || currentUserEmail !== AUTHORIZED_DEVELOPER_EMAIL) {
-    return null;
-  }
-
   const [notificationState, setNotificationState] = useState(
     typeof Notification !== 'undefined' ? Notification.permission : 'unknown'
   );
   const [isTestingPush, setIsTestingPush] = useState(false);
-  const [deviceInfo, setDeviceInfo] = useState({
+
+  // Enforce zero-leakage security AFTER hooks (valid React Rules of Hooks)
+  if (!isOpen || currentUserEmail !== AUTHORIZED_DEVELOPER_EMAIL) {
+    return null;
+  }
+
+  const fcmToken = (() => {
+    try {
+      return window.NativeBridge?.getFcmToken?.() || localStorage.getItem('fcm_token') || '';
+    } catch {
+      return '';
+    }
+  })();
+
+  const subscriptionId = (() => {
+    try {
+      return window.NativeBridge?.getOneSignalSubscriptionId?.() || localStorage.getItem('onesignal_subscription_id') || '';
+    } catch {
+      return '';
+    }
+  })();
+
+  const networkType = typeof navigator !== 'undefined'
+    ? (navigator.connection?.effectiveType || (navigator.onLine ? 'online' : 'offline'))
+    : 'unknown';
+
+  const deviceInfo = {
     userAgent: navigator.userAgent,
     isStandalone: window.matchMedia('(display-mode: standalone)').matches,
     isCapacitor: !!window.Capacitor,
     platform: window.Capacitor?.getPlatform?.() || 'web'
-  });
+  };
 
   const handleTestPush = async () => {
     setIsTestingPush(true);
@@ -30,16 +51,16 @@ export default function DeveloperDiagnosticsModal({ isOpen, onClose, currentUser
     try {
       const res = await sendPushNotification({
         title: '🧪 اختبار إشعار مزار الهندسي',
-        message: `وصول مؤكد بجودة FCM v1 على معرف العميل: ${userId || 'عام'}`,
+        message: `وصول مؤكد بجودة FCM v1 على معرف العميل: ${userId || userRole || 'admin'}`,
         targetUserId: userId || null,
-        targetRole: userRole || null,
+        targetRole: userRole || 'admin',
         data: { test: true, timestamp: Date.now() }
       });
 
       if (res?.error) {
         toast.error(`فشل الإرسال: ${res.error.message || JSON.stringify(res.error)}`, { id: toastId });
       } else {
-        toast.success('تم إرسال الإشعار بنجاح عبر الـ Backend (Zero Trust)!', { id: toastId });
+        toast.success('تم إرسال الإشعار بنجاح عبر send-push (Zero Trust)!', { id: toastId });
       }
     } catch (err) {
       toast.error('خطأ غير متوقع في الاتصال بالخادم', { id: toastId });
@@ -65,8 +86,8 @@ export default function DeveloperDiagnosticsModal({ isOpen, onClose, currentUser
               DEVELOPER ONLY
             </span>
           </div>
-          <button 
-            onClick={onClose} 
+          <button
+            onClick={onClose}
             className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
           >
             <X size={18} />
@@ -88,11 +109,19 @@ export default function DeveloperDiagnosticsModal({ isOpen, onClose, currentUser
               </div>
               <div className="flex justify-between py-1 border-b border-slate-800">
                 <span className="text-slate-400">REST API Key Location:</span>
-                <span className="text-amber-300 font-bold">Supabase Secrets Only (Zero-Trust Backend)</span>
+                <span className="text-amber-300 font-bold">Supabase Secrets Only (send-push)</span>
               </div>
-              <div className="flex justify-between py-1">
+              <div className="flex justify-between py-1 border-b border-slate-800">
                 <span className="text-slate-400">Active Identity (external_id):</span>
                 <span className="text-cyan-300 font-bold">{userId || 'Unauthenticated'}</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-slate-800">
+                <span className="text-slate-400">FCM Token (Native):</span>
+                <span className="text-emerald-300 font-bold">{fcmToken ? `${fcmToken.slice(0, 12)}...${fcmToken.slice(-8)}` : 'Not Available'}</span>
+              </div>
+              <div className="flex justify-between py-1">
+                <span className="text-slate-400">OneSignal Subscription ID:</span>
+                <span className="text-cyan-300 font-bold">{subscriptionId || 'Pending'}</span>
               </div>
             </div>
           </div>
@@ -108,15 +137,19 @@ export default function DeveloperDiagnosticsModal({ isOpen, onClose, currentUser
             <div className="space-y-1 text-slate-300">
               <div className="flex justify-between py-1 border-b border-slate-800">
                 <span className="text-slate-400">Android Channel ID:</span>
-                <span className="text-cyan-300">default_notification_channel (IMPORTANCE_HIGH)</span>
+                <span className="text-cyan-300">urgent_notification_channel (IMPORTANCE_HIGH)</span>
               </div>
               <div className="flex justify-between py-1 border-b border-slate-800">
                 <span className="text-slate-400">Delivery Priority:</span>
                 <span className="text-emerald-300">Priority 10 (FCM High / Instant Wake)</span>
               </div>
-              <div className="flex justify-between py-1">
+              <div className="flex justify-between py-1 border-b border-slate-800">
                 <span className="text-slate-400">Target Role:</span>
                 <span className="text-slate-300">{userRole || 'pilgrim'}</span>
+              </div>
+              <div className="flex justify-between py-1">
+                <span className="text-slate-400 flex items-center gap-1"><Wifi size={12} /> Network Status:</span>
+                <span className="text-emerald-300">{networkType}</span>
               </div>
             </div>
             <div className="pt-2 flex gap-2">

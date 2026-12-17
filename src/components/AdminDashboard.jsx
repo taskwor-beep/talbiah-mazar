@@ -1,12 +1,14 @@
 import React, { useState, useEffect } from 'react';
-import { Users, UserPlus, Settings, List as ListIcon, Check, X, Megaphone, Smartphone, Star, Search, Shield, Save, Package, Percent, DollarSign, Wallet, Send, Bell } from 'lucide-react';
+import { Users, UserPlus, Settings, List as ListIcon, Check, X, Megaphone, Smartphone, Star, Search, Shield, Save, Percent, Send, MapPin, Wrench } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { supabase } from '../lib/supabase';
 import Footer from './Footer';
-import { sendPushNotification, showExternalNotification } from '../lib/onesignal';
+import AdminLiveMap from './AdminLiveMap';
+import { sendPushNotification } from '../lib/onesignal';
 
-export default function AdminDashboard({ userName, onLogout, onGoHome }) {
-  const [activeTab, setActiveTab] = useState('users');
+export default function AdminDashboard({ userName, userEmail, onOpenDiagnostics, onLogout, onGoHome }) {
+  const [activeTab, setActiveTab] = useState('live_map');
+  const [searchQuery, setSearchQuery] = useState('');
   
   const [users, setUsers] = useState([]);
   const [driverRequests, setDriverRequests] = useState([]);
@@ -27,29 +29,18 @@ export default function AdminDashboard({ userName, onLogout, onGoHome }) {
   useEffect(() => {
     fetchData();
 
-    // Listen for new orders and driver registrations to notify Admin
-    const sub = supabase
-      .channel('admin_global_channel')
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, (payload) => {
-        showExternalNotification({
-          title: '📋 طلب رحلة جديد في النظام!',
-          message: `طلب جديد: من ${payload.new?.pickup_address || 'العميل'} إلى ${payload.new?.dropoff_address || 'الوجهة'}`,
-          url: '/'
-        });
-        toast('طلب رحلة جديد في النظام!', { icon: '📋' });
-      })
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'drivers' }, () => {
-        showExternalNotification({
-          title: '🚗 طلب انضمام سائق جديد!',
-          message: 'سجل كابتن جديد وينتظر مراجعة حسابه واعتماده.',
-          url: '/'
-        });
-        toast('طلب انضمام سائق جديد!', { icon: '🚗' });
-      })
-      .subscribe();
+    const handleResumeOrPush = () => {
+      if (document.visibilityState === 'visible') {
+        fetchData();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleResumeOrPush);
+    window.addEventListener('mazar:push-received', fetchData);
 
     return () => {
-      supabase.removeChannel(sub);
+      document.removeEventListener('visibilitychange', handleResumeOrPush);
+      window.removeEventListener('mazar:push-received', fetchData);
     };
   }, []);
 
@@ -114,7 +105,6 @@ export default function AdminDashboard({ userName, onLogout, onGoHome }) {
           title: '🎉 تهانينا! تم اعتماد حسابك كسائق في مزار',
           message: 'تمت مراجعة بياناتك واعتماد حسابك ككابتن في مزار. يمكنك الآن استقبال المشاوير والطلبات!',
           targetUserId: driverData.user_id,
-          targetRole: 'driver',
           targetUrl: '/'
         }).catch(console.error);
       }
@@ -132,11 +122,13 @@ export default function AdminDashboard({ userName, onLogout, onGoHome }) {
     setIsSendingBroadcast(true);
     toast.loading('جاري إرسال الإشعار لجميع الأجهزة المستهدفة...', { id: 'broadcast' });
     try {
-      const targetRole = broadcastMessage.targetRole === 'all' ? null : broadcastMessage.targetRole;
+      const isAll = broadcastMessage.targetRole === 'all';
+      const targetRole = isAll ? null : broadcastMessage.targetRole;
       await sendPushNotification({
         title: broadcastMessage.title,
         message: broadcastMessage.message,
-        targetRole: targetRole,
+        targetRole,
+        broadcastAll: isAll,
         targetUrl: '/'
       });
       toast.success('تم إرسال الإشعار بنجاح إلى جميع الأجهزة المشتركة! 📲', { id: 'broadcast' });
@@ -233,6 +225,13 @@ export default function AdminDashboard({ userName, onLogout, onGoHome }) {
 
         <nav className="flex-1 space-y-2">
           <button 
+            onClick={() => setActiveTab('live_map')}
+            className={`w-full flex items-center gap-3 p-3 rounded-xl font-bold transition ${activeTab === 'live_map' ? 'bg-orange-500 text-white' : 'text-slate-400 hover:bg-slate-800'}`}
+          >
+            <MapPin size={20} /> تتبع الرحلات مباشر
+            <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse mr-auto"></span>
+          </button>
+          <button 
             onClick={() => setActiveTab('users')}
             className={`w-full flex items-center gap-3 p-3 rounded-xl font-bold transition ${activeTab === 'users' ? 'bg-orange-500 text-white' : 'text-slate-400 hover:bg-slate-800'}`}
           >
@@ -276,6 +275,14 @@ export default function AdminDashboard({ userName, onLogout, onGoHome }) {
               <p className="text-xs text-orange-400 font-bold">مدير النظام</p>
             </div>
           </div>
+          {userEmail === 'madaniameur26@gmail.com' && onOpenDiagnostics && (
+            <button
+              onClick={onOpenDiagnostics}
+              className="w-full flex items-center justify-center gap-2 p-2.5 mb-2 bg-emerald-900/40 hover:bg-emerald-800/60 text-emerald-300 border border-emerald-500/30 rounded-xl font-bold text-xs transition"
+            >
+              <Wrench size={16} /> تشخيص الإشعارات (للمطور)
+            </button>
+          )}
           <button onClick={onLogout} className="w-full flex items-center justify-center gap-3 p-3 bg-slate-800 hover:bg-red-600 text-white rounded-xl font-bold transition">
             تسجيل الخروج
           </button>
@@ -292,6 +299,7 @@ export default function AdminDashboard({ userName, onLogout, onGoHome }) {
 
         <div className="mb-10">
           <h1 className="text-3xl font-black text-slate-900 mb-2">
+            {activeTab === 'live_map' && 'خريطة تتبع الرحلات المباشرة 🗺️'}
             {activeTab === 'users' && 'المسجلون في المنصة'}
             {activeTab === 'drivers' && 'مراجعة طلبات انضمام السائقين'}
             {activeTab === 'offers' && 'مراجعة عروض السائقين'}
@@ -301,14 +309,23 @@ export default function AdminDashboard({ userName, onLogout, onGoHome }) {
           <p className="text-slate-500">مرحباً بك في لوحة تحكم الإدارة المركزية لمزار.</p>
         </div>
 
+        {/* Live Map Tab */}
+        {activeTab === 'live_map' && <AdminLiveMap />}
+
         {/* Users Tab */}
         {activeTab === 'users' && (
           <div className="bg-white rounded-3xl shadow-sm border border-gray-100 overflow-hidden">
-            <div className="p-6 border-b border-gray-100 flex justify-between items-center">
+            <div className="p-6 border-b border-gray-100 flex justify-between items-center flex-wrap gap-3">
               <h2 className="font-bold text-lg">قائمة المستخدمين</h2>
               <div className="relative">
                 <Search size={18} className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400" />
-                <input type="text" placeholder="بحث..." className="pl-4 pr-10 py-2 bg-slate-50 border border-gray-200 rounded-lg text-sm focus:outline-none focus:border-orange-500" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="بحث بالاسم أو الهاتف..."
+                  className="pl-4 pr-10 py-2 bg-slate-50 border border-gray-200 rounded-lg text-sm focus:outline-none focus:border-orange-500"
+                />
               </div>
             </div>
             <div className="overflow-x-auto">
@@ -322,7 +339,13 @@ export default function AdminDashboard({ userName, onLogout, onGoHome }) {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                  {users.map(user => (
+                  {users
+                    .filter((u) => {
+                      const q = searchQuery.trim().toLowerCase();
+                      if (!q) return true;
+                      return (u.full_name || '').toLowerCase().includes(q) || (u.phone_number || '').includes(q);
+                    })
+                    .map(user => (
                     <tr key={user.id} className="hover:bg-slate-50 transition">
                       <td className="p-4 font-bold text-slate-800">{user.full_name}</td>
                       <td className="p-4 text-slate-600" dir="ltr">{user.phone_number}</td>
@@ -747,20 +770,24 @@ export default function AdminDashboard({ userName, onLogout, onGoHome }) {
 
       {/* Mobile Bottom Navigation */}
       <div className="md:hidden fixed bottom-0 left-0 right-0 bg-white border-t border-gray-100 flex justify-around p-3 z-50 shadow-[0_-10px_20px_rgba(0,0,0,0.05)]">
-         <button onClick={() => setActiveTab('drivers')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'drivers' ? 'text-red-600' : 'text-gray-400'}`}>
-           <Users size={24} />
-           <span className="text-[10px] font-bold">السائقين</span>
+         <button onClick={() => setActiveTab('live_map')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'live_map' ? 'text-red-600' : 'text-gray-400'}`}>
+           <MapPin size={22} />
+           <span className="text-[10px] font-bold">الخريطة</span>
          </button>
-         <button onClick={() => setActiveTab('packages')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'packages' ? 'text-red-600' : 'text-gray-400'}`}>
-           <Package size={24} />
-           <span className="text-[10px] font-bold">الباقات</span>
+         <button onClick={() => setActiveTab('users')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'users' ? 'text-red-600' : 'text-gray-400'}`}>
+           <Users size={22} />
+           <span className="text-[10px] font-bold">المسجلون</span>
+         </button>
+         <button onClick={() => setActiveTab('drivers')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'drivers' ? 'text-red-600' : 'text-gray-400'}`}>
+           <UserPlus size={22} />
+           <span className="text-[10px] font-bold">السائقون</span>
          </button>
          <button onClick={() => setActiveTab('offers')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'offers' ? 'text-red-600' : 'text-gray-400'}`}>
-           <ListIcon size={24} />
+           <ListIcon size={22} />
            <span className="text-[10px] font-bold">العروض</span>
          </button>
          <button onClick={() => setActiveTab('settings')} className={`p-2 flex flex-col items-center gap-1 ${activeTab === 'settings' ? 'text-red-600' : 'text-gray-400'}`}>
-           <Settings size={24} />
+           <Settings size={22} />
            <span className="text-[10px] font-bold">الإعدادات</span>
          </button>
       </div>
