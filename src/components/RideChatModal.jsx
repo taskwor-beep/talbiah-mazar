@@ -24,6 +24,7 @@ export default function RideChatModal({
   const [tableMissing, setTableMissing] = useState(false);
   const endRef = useRef(null);
   const seenIdsRef = useRef(new Set());
+  const lastCreatedAtRef = useRef(null);
 
   const markAsRead = useCallback((oid) => {
     if (!oid) return;
@@ -35,15 +36,22 @@ export default function RideChatModal({
     }
   }, [onMessagesRead]);
 
-  const fetchMessages = useCallback(async ({ silent = false } = {}) => {
+  const fetchMessages = useCallback(async ({ silent = false, incremental = false } = {}) => {
     if (!orderId) return;
     if (!silent) setIsLoading(true);
     try {
-      const { data, error } = await supabase
+      const useIncremental = incremental && !!lastCreatedAtRef.current;
+      let query = supabase
         .from('ride_messages')
         .select('*')
         .eq('order_id', orderId)
         .order('created_at', { ascending: true });
+
+      if (useIncremental) {
+        query = query.gt('created_at', lastCreatedAtRef.current);
+      }
+
+      const { data, error } = await query;
 
       if (error) {
         if (error.code === '42P01' || error.message?.includes('ride_messages')) {
@@ -52,23 +60,47 @@ export default function RideChatModal({
         return;
       }
       setTableMissing(false);
-      if (data) {
+      if (data && data.length > 0) {
         const hadBaseline = seenIdsRef.current.size > 0;
         let incomingFromOther = false;
+        const freshRows = [];
         data.forEach((m) => {
           if (!seenIdsRef.current.has(m.id)) {
             if (hadBaseline && m.sender_role !== currentUserRole) {
               incomingFromOther = true;
             }
             seenIdsRef.current.add(m.id);
+            freshRows.push(m);
           }
         });
+
+        const latestRow = data[data.length - 1];
+        if (latestRow?.created_at) {
+          lastCreatedAtRef.current = latestRow.created_at;
+        }
+
         if (incomingFromOther) {
           playChatBell();
         }
-        setMessages(data);
+
+        if (useIncremental) {
+          if (freshRows.length > 0) {
+            setMessages((prev) => {
+              const existingIds = new Set(prev.map((p) => p.id));
+              const toAppend = freshRows.filter((r) => !existingIds.has(r.id));
+              return toAppend.length > 0 ? [...prev, ...toAppend] : prev;
+            });
+            markAsRead(orderId);
+            setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+          }
+        } else {
+          setMessages(data);
+          markAsRead(orderId);
+          setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+        }
+      } else if (!useIncremental && data) {
+        setMessages([]);
         markAsRead(orderId);
-        setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
       }
     } finally {
       if (!silent) setIsLoading(false);
@@ -77,68 +109,51 @@ export default function RideChatModal({
 
   useEffect(() => {
     seenIdsRef.current = new Set();
+    lastCreatedAtRef.current = null;
     setMessages([]);
   }, [orderId]);
 
   useEffect(() => {
     if (!isOpen || !orderId) return;
-    fetchMessages();
+    fetchMessages({ silent: false, incremental: false });
 
     const handlePushOrFocus = () => {
       if (document.visibilityState === 'visible') {
-        fetchMessages({ silent: true });
+        fetchMessages({ silent: true, incremental: true });
       }
     };
-    const handlePush = () => fetchMessages({ silent: true });
+    const handlePush = () => fetchMessages({ silent: true, incremental: true });
 
     window.addEventListener('mazar:push-received', handlePush);
     window.addEventListener('focus', handlePushOrFocus);
 
-    let channel = null;
+    let broadcastChannel = null;
     try {
-      channel = supabase
-        .channel(`ride-chat-${orderId}`)
-        .on(
-          'postgres_changes',
-          {
-            event: 'INSERT',
-            schema: 'public',
-            table: 'ride_messages',
-            filter: `order_id=eq.${orderId}`,
-          },
-          (payload) => {
-            const incoming = payload?.new;
-            if (!incoming || !incoming.id) return;
-            setMessages((prev) => {
-              if (prev.some((m) => m.id === incoming.id)) return prev;
-              if (incoming.sender_role !== currentUserRole) {
-                playChatBell();
-              }
-              seenIdsRef.current.add(incoming.id);
-              return [...prev, incoming];
-            });
-            markAsRead(orderId);
-            setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+      if (typeof BroadcastChannel !== 'undefined') {
+        broadcastChannel = new BroadcastChannel('mazar-sync');
+        broadcastChannel.onmessage = (event) => {
+          if (event?.data?.type === 'chat-message' && (!event.data?.detail?.orderId || event.data.detail.orderId === orderId)) {
+            fetchMessages({ silent: true, incremental: true });
           }
-        )
-        .subscribe();
+        };
+      }
     } catch (_) {}
 
     const pollId = setInterval(() => {
       if (document.visibilityState === 'visible') {
-        fetchMessages({ silent: true });
+        fetchMessages({ silent: true, incremental: true });
       }
-    }, 4000);
+    }, 5000);
 
     return () => {
       clearInterval(pollId);
       window.removeEventListener('mazar:push-received', handlePush);
       window.removeEventListener('focus', handlePushOrFocus);
-      if (channel) {
-        try { supabase.removeChannel(channel); } catch (_) {}
+      if (broadcastChannel) {
+        try { broadcastChannel.close(); } catch (_) {}
       }
     };
-  }, [isOpen, orderId, currentUserRole, fetchMessages, markAsRead]);
+  }, [isOpen, orderId, currentUserRole, fetchMessages]);
 
   if (!isOpen) return null;
 

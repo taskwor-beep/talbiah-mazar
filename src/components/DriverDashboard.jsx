@@ -457,14 +457,13 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     }
   };
 
-  // Event-Driven, Web Realtime & Cross-Tab Orders + Chat Sync (works across all tabs on Web!)
+  // Event-Driven, OneSignal Push & Strictly Visible-Only Orders + Chat Sync (ZERO Supabase Realtime!)
   useEffect(() => {
     if (!driverId) return;
 
     let cancelled = false;
     let syncTimerId = null;
     let broadcastChannel = null;
-    let realtimeChannel = null;
     const isWeb = !isNativePlatform();
 
     const syncDriverChats = async () => {
@@ -476,7 +475,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
             .select('id')
             .eq('driver_id', driverId)
             .order('created_at', { ascending: false })
-            .limit(40);
+            .limit(20);
           if (ordRows) {
             orderIds = ordRows.map((r) => r.id);
             driverOrderIdsRef.current = orderIds;
@@ -489,7 +488,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           .select('id, order_id, sender_role, sender_name, message, created_at')
           .in('order_id', orderIds)
           .order('created_at', { ascending: false })
-          .limit(60);
+          .limit(10);
 
         if (msgErr || !msgRows) return;
 
@@ -543,19 +542,15 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
 
     const scheduleNextSync = () => {
       if (syncTimerId) clearTimeout(syncTimerId);
-      if (cancelled) return;
-      if (!isWeb && document.visibilityState !== 'visible') return;
-      const delay = isWeb
-        ? (document.visibilityState === 'visible' ? 5000 : 12000)
-        : 10000;
+      if (cancelled || document.visibilityState !== 'visible') return;
       syncTimerId = setTimeout(async () => {
-        if (cancelled) return;
+        if (cancelled || document.visibilityState !== 'visible') return;
         if (isOnline) {
           await fetchLiveOrdersOnly(driverId);
         }
         await syncDriverChats();
         scheduleNextSync();
-      }, delay);
+      }, 15000);
     };
 
     const handleResumeOrPush = () => {
@@ -564,7 +559,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
         if (isOnline) fetchLiveOrdersOnly(driverId);
         syncDriverChats();
         scheduleNextSync();
-      } else if (!isWeb && syncTimerId) {
+      } else if (syncTimerId) {
         clearTimeout(syncTimerId);
         syncTimerId = null;
       }
@@ -595,46 +590,6 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     syncDriverChats();
     scheduleNextSync();
 
-    if (isWeb) {
-      try {
-        realtimeChannel = supabase
-          .channel(`driver-web-alerts-${driverId}`)
-          .on(
-            'postgres_changes',
-            { event: '*', schema: 'public', table: 'orders' },
-            (payload) => {
-              const row = payload?.new;
-              if (!row) return;
-              if (
-                row.driver_id === driverId ||
-                (!row.driver_id && row.status === 'pending') ||
-                (activeRideRef.current && row.id === activeRideRef.current.id)
-              ) {
-                if (row.driver_id === driverId && !driverOrderIdsRef.current.includes(row.id)) {
-                  driverOrderIdsRef.current = [row.id, ...driverOrderIdsRef.current];
-                }
-                if (isOnline) fetchLiveOrdersOnly(driverId);
-              }
-            }
-          )
-          .on(
-            'postgres_changes',
-            { event: 'INSERT', schema: 'public', table: 'ride_messages' },
-            (payload) => {
-              const m = payload?.new;
-              if (!m) return;
-              if (
-                driverOrderIdsRef.current.includes(m.order_id) ||
-                (activeRideRef.current && m.order_id === activeRideRef.current.id)
-              ) {
-                syncDriverChats();
-              }
-            }
-          )
-          .subscribe();
-      } catch (_) {}
-    }
-
     try {
       if (typeof BroadcastChannel !== 'undefined') {
         broadcastChannel = new BroadcastChannel('mazar-sync');
@@ -653,9 +608,6 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
     return () => {
       cancelled = true;
       if (syncTimerId) clearTimeout(syncTimerId);
-      if (realtimeChannel) {
-        try { supabase.removeChannel(realtimeChannel); } catch (_) {}
-      }
       if (broadcastChannel) {
         try { broadcastChannel.close(); } catch (_) {}
       }

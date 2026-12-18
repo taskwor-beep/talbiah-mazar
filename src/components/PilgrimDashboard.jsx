@@ -785,7 +785,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
         if (cancelled || document.visibilityState !== 'visible') return;
         await syncActiveOrderAndDriver();
         scheduleNextSync();
-      }, 8000);
+      }, 12000);
     };
 
     const handleResumeOrPush = () => {
@@ -832,13 +832,14 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     };
   }, [currentOrderId, syncActiveOrderAndDriver]);
 
-  // Global Pilgrim Chat & Web Realtime Notification Sync (works across all tabs + Web background)
+  // Global Pilgrim Chat & OneSignal Push Sync (ZERO Supabase Realtime — visible/active-only fallback!)
   useEffect(() => {
     const resolvedId = propUserId || userId || localStorage.getItem('userId');
     if (!resolvedId) return;
 
     let cancelled = false;
     let pollTimerId = null;
+    let broadcastChannel = null;
     const isWeb = !isNativePlatform();
 
     const syncIncomingChats = async () => {
@@ -851,7 +852,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
             .eq('customer_id', resolvedId)
             .not('driver_id', 'is', null)
             .order('created_at', { ascending: false })
-            .limit(40);
+            .limit(20);
           if (ordRows) {
             orderIds = ordRows.map((r) => r.id);
             pilgrimOrderIdsRef.current = orderIds;
@@ -864,7 +865,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
           .select('id, order_id, sender_role, sender_name, message, created_at')
           .in('order_id', orderIds)
           .order('created_at', { ascending: false })
-          .limit(60);
+          .limit(10);
 
         if (msgErr || !msgRows) return;
 
@@ -918,49 +919,27 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
     const schedulePoll = () => {
       if (pollTimerId) clearTimeout(pollTimerId);
-      if (cancelled) return;
-      if (!isWeb && document.visibilityState !== 'visible') return;
-      const delay = document.visibilityState === 'visible' ? 6000 : 12000;
+      if (cancelled || document.visibilityState !== 'visible') return;
+      if (!currentOrderId && activeTab !== 'chats') return;
       pollTimerId = setTimeout(async () => {
-        if (cancelled) return;
+        if (cancelled || document.visibilityState !== 'visible') return;
         await syncIncomingChats();
-        if (currentOrderId && isWeb) {
-          await syncActiveOrderAndDriver();
-        }
         schedulePoll();
-      }, delay);
+      }, 20000);
     };
 
     syncIncomingChats();
     schedulePoll();
 
-    let realtimeChannel = null;
-    if (isWeb) {
-      try {
-        realtimeChannel = supabase
-          .channel(`pilgrim-web-alerts-${resolvedId}`)
-          .on(
-            'postgres_changes',
-            { event: 'UPDATE', schema: 'public', table: 'orders', filter: `customer_id=eq.${resolvedId}` },
-            () => {
-              syncActiveOrderAndDriver();
-              fetchPastTrips();
-            }
-          )
-          .on(
-            'postgres_changes',
-            { event: 'INSERT', schema: 'public', table: 'ride_messages' },
-            (payload) => {
-              const m = payload?.new;
-              if (!m) return;
-              if (pilgrimOrderIdsRef.current.includes(m.order_id) || m.order_id === currentOrderId) {
-                syncIncomingChats();
-              }
-            }
-          )
-          .subscribe();
-      } catch (_) {}
-    }
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        broadcastChannel = new BroadcastChannel('mazar-sync');
+        broadcastChannel.onmessage = () => {
+          syncIncomingChats();
+          setChatRefreshKey((k) => k + 1);
+        };
+      }
+    } catch (_) {}
 
     const onPush = (ev) => {
       setWebPushPerm(getWebPushStatus().permission);
@@ -985,6 +964,9 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       if (document.visibilityState === 'visible') {
         syncIncomingChats();
         schedulePoll();
+      } else if (pollTimerId) {
+        clearTimeout(pollTimerId);
+        pollTimerId = null;
       }
     };
 
@@ -995,14 +977,14 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     return () => {
       cancelled = true;
       if (pollTimerId) clearTimeout(pollTimerId);
-      if (realtimeChannel) {
-        try { supabase.removeChannel(realtimeChannel); } catch (_) {}
+      if (broadcastChannel) {
+        try { broadcastChannel.close(); } catch (_) {}
       }
       window.removeEventListener('mazar:push-received', onPush);
       window.removeEventListener('focus', onVisOrFocus);
       document.removeEventListener('visibilitychange', onVisOrFocus);
     };
-  }, [propUserId, userId, currentOrderId, syncActiveOrderAndDriver, ringBellSafe, pushWebNotification]);
+  }, [propUserId, userId, currentOrderId, activeTab, syncActiveOrderAndDriver, ringBellSafe, pushWebNotification]);
 
   const submitDriverRating = async (e) => {
     e.preventDefault();
