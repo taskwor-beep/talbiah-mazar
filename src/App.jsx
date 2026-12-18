@@ -9,6 +9,7 @@ import AdminDashboard from './components/AdminDashboard';
 import GlobalPopups from './components/GlobalPopups';
 import OEMBatteryModal from './components/OEMBatteryModal';
 import DeveloperDiagnosticsModal from './components/DeveloperDiagnosticsModal';
+import SplashScreen from './components/SplashScreen';
 import { loginOneSignalUser, logoutOneSignal, requestNotificationPermission } from './lib/onesignal';
 import { hashPassword, verifyPassword } from './lib/auth';
 
@@ -29,6 +30,13 @@ export default function App() {
   const [isOEMModalOpen, setIsOEMModalOpen] = useState(false);
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
   const [appReturnDeepLink, setAppReturnDeepLink] = useState(null);
+  const [showSplash, setShowSplash] = useState(() => {
+    try {
+      return !window.location.search.includes('payment_status=');
+    } catch {
+      return true;
+    }
+  });
 
   React.useEffect(() => {
     const handleBeforeInstall = (e) => {
@@ -294,6 +302,7 @@ export default function App() {
   if (isLoggedIn && currentView === 'dashboard') {
     return (
       <>
+        {showSplash && <SplashScreen onFinish={() => setShowSplash(false)} />}
         <Toaster />
         <GlobalPopups userRole={userRole} />
         <OEMBatteryModal isOpen={isOEMModalOpen} onClose={() => setIsOEMModalOpen(false)} />
@@ -339,6 +348,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen font-sans text-gray-900 bg-orange-50 selection:bg-orange-200">
+      {showSplash && <SplashScreen onFinish={() => setShowSplash(false)} />}
       <Toaster />
       
       {/* Navbar */}
@@ -443,7 +453,7 @@ export default function App() {
               >
                 <Download size={20} />
                 <span>تحميل تطبيق مزار (APK للأندرويد)</span>
-                <span className="bg-white/20 text-[10px] px-2 py-0.5 rounded-full font-sans">v2.6</span>
+                <span className="bg-white/20 text-[10px] px-2 py-0.5 rounded-full font-sans">v2.7</span>
               </a>
               <button 
                 onClick={() => setIsOEMModalOpen(true)}

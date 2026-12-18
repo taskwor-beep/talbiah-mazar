@@ -12,3 +12,219 @@
     font-family: var(--font-sans);
   }
 }
+
+/* Luxury MBC3-Style Animated Splash Keyframes */
+@keyframes mazarBouncePop {
+  0% {
+    opacity: 0;
+    transform: scale(0.18) rotate(-16deg);
+  }
+  42% {
+    opacity: 1;
+    transform: scale(1.14) rotate(5deg);
+  }
+  65% {
+    transform: scale(0.94) rotate(-2deg);
+  }
+  82% {
+    transform: scale(1.03) rotate(1deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+@keyframes mazarRingBurst {
+  0% {
+    opacity: 0;
+    transform: scale(0.35);
+  }
+  25% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.35);
+  }
+}
+
+@keyframes mazarOrbitSpin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes mazarOrbitSpinReverse {
+  0% {
+    transform: rotate(360deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes mazarSheenSweep {
+  0% {
+    transform: translateX(-160%) skewX(-24deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.9;
+  }
+  70% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translateX(220%) skewX(-24deg);
+    opacity: 0;
+  }
+}
+
+@keyframes mazarSparklePop {
+  0%, 100% {
+    opacity: 0;
+    transform: scale(0.25) rotate(0deg);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1.15) rotate(45deg);
+  }
+  75% {
+    opacity: 0.8;
+    transform: scale(0.85) rotate(90deg);
+  }
+}
+
+@keyframes mazarFloatOrb {
+  0%, 100% {
+    transform: translateY(0px) scale(1);
+    opacity: 0.35;
+  }
+  50% {
+    transform: translateY(-14px) scale(1.25);
+    opacity: 0.85;
+  }
+}
+
+@keyframes mazarTextRise {
+  0% {
+    opacity: 0;
+    transform: translateY(20px) scale(0.95);
+    filter: blur(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    filter: blur(0px);
+  }
+}
+
+@keyframes mazarProgressBeam {
+  0% {
+    transform: scaleX(0);
+  }
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes mazarSplashFadeOut {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.06);
+  }
+}
+
+.animate-mazar-bounce {
+  animation: mazarBouncePop 0.95s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-mazar-ring-1 {
+  animation: mazarRingBurst 1.6s cubic-bezier(0.16, 1, 0.3, 1) 0.15s infinite;
+}
+
+.animate-mazar-ring-2 {
+  animation: mazarRingBurst 1.6s cubic-bezier(0.16, 1, 0.3, 1) 0.75s infinite;
+}
+
+.animate-mazar-orbit {
+  animation: mazarOrbitSpin 9s linear infinite;
+}
+
+.animate-mazar-orbit-reverse {
+  animation: mazarOrbitSpinReverse 13s linear infinite;
+}
+
+.animate-mazar-sheen {
+  animation: mazarSheenSweep 1.35s ease-in-out 0.65s forwards;
+}
+
+.animate-mazar-sparkle-1 {
+  animation: mazarSparklePop 1.5s ease-in-out 0.45s infinite;
+}
+
+.animate-mazar-sparkle-2 {
+  animation: mazarSparklePop 1.7s ease-in-out 0.8s infinite;
+}
+
+.animate-mazar-sparkle-3 {
+  animation: mazarSparklePop 1.6s ease-in-out 1.1s infinite;
+}
+
+.animate-mazar-sparkle-4 {
+  animation: mazarSparklePop 1.8s ease-in-out 0.6s infinite;
+}
+
+.animate-mazar-float {
+  animation: mazarFloatOrb 3s ease-in-out infinite;
+}
+
+.animate-mazar-text-1 {
+  opacity: 0;
+  animation: mazarTextRise 0.65s cubic-bezier(0.22, 1, 0.36, 1) 0.5s forwards;
+}
+
+.animate-mazar-text-2 {
+  opacity: 0;
+  animation: mazarTextRise 0.65s cubic-bezier(0.22, 1, 0.36, 1) 0.78s forwards;
+}
+
+.animate-mazar-progress {
+  transform-origin: right center;
+  animation: mazarProgressBeam 2.15s cubic-bezier(0.22, 1, 0.36, 1) 0.15s forwards;
+}
+
+.animate-mazar-splash-exit {
+  animation: mazarSplashFadeOut 0.45s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-mazar-bounce,
+  .animate-mazar-ring-1,
+  .animate-mazar-ring-2,
+  .animate-mazar-orbit,
+  .animate-mazar-orbit-reverse,
+  .animate-mazar-sheen,
+  .animate-mazar-sparkle-1,
+  .animate-mazar-sparkle-2,
+  .animate-mazar-sparkle-3,
+  .animate-mazar-sparkle-4,
+  .animate-mazar-float,
+  .animate-mazar-text-1,
+  .animate-mazar-text-2,
+  .animate-mazar-progress,
+  .animate-mazar-splash-exit {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+    filter: none !important;
+  }
+}

@@ -518,7 +518,9 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
 
         if (newlyReceived.length > 0) {
           const latest = newlyReceived[0];
-          const isOpenForThisOrder = chatTargetRef.current?.orderId === latest.order_id;
+          const isOpenForThisOrder =
+            chatTargetRef.current?.orderId === latest.order_id ||
+            (Array.isArray(chatTargetRef.current?.orderIds) && chatTargetRef.current.orderIds.includes(latest.order_id));
           setChatRefreshKey((k) => k + 1);
           if (!isOpenForThisOrder) {
             const title = `💬 رسالة جديدة من ${latest.sender_name || 'المعتمر'}`;
@@ -1234,7 +1236,7 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       </aside>
 
       {/* Main Area */}
-      <main className="flex-1 p-4 md:p-8 h-screen overflow-y-auto pb-24 md:pb-8">
+      <main className="flex-1 min-w-0 w-full p-4 md:p-8 h-screen overflow-y-auto overflow-x-hidden pb-24 md:pb-8">
         <div className="flex justify-between items-center mb-8 bg-white p-4 rounded-3xl shadow-sm border border-gray-100 md:hidden">
            <div className="flex items-center gap-2 cursor-pointer" onClick={onGoHome}>
              <img src="/logo-circle.png" alt="مزار سائق" className="w-8 h-8 rounded-full shadow-sm object-cover" />
@@ -2533,6 +2535,9 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
           setChatRefreshKey((k) => k + 1);
         }}
         orderId={chatTarget?.orderId}
+        orderIds={chatTarget?.orderIds}
+        partnerKey={chatTarget?.partnerKey}
+        driverId={driverId}
         currentUserId={driverProfile.userId || propUserId}
         currentUserName={driverProfile.full_name || userName}
         currentUserRole="driver"

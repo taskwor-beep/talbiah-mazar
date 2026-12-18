@@ -13,6 +13,27 @@ const STATUS_LABELS = {
   cancelled: { text: 'ملغية', cls: 'bg-red-100 text-red-600' },
 };
 
+function getPartnerLastReadMs(partnerKey, orderIds) {
+  let maxTs = 0;
+  try {
+    if (partnerKey) {
+      const pSaved = localStorage.getItem(`mazar_chat_last_read_partner_${partnerKey}`);
+      if (pSaved) {
+        const t = new Date(pSaved).getTime();
+        if (!Number.isNaN(t)) maxTs = Math.max(maxTs, t);
+      }
+    }
+    (orderIds || []).forEach((oid) => {
+      const oSaved = localStorage.getItem(`mazar_chat_last_read_${oid}`);
+      if (oSaved) {
+        const t = new Date(oSaved).getTime();
+        if (!Number.isNaN(t)) maxTs = Math.max(maxTs, t);
+      }
+    });
+  } catch (_) {}
+  return maxTs;
+}
+
 export default function ConversationsPanel({
   role = 'pilgrim',
   currentUserId,
@@ -63,7 +84,7 @@ export default function ConversationsPanel({
       }
 
       const orderIds = orders.map((o) => o.id);
-      let messagesByOrder = {};
+      const messagesByOrder = {};
 
       const { data: msgRows, error: msgErr } = await supabase
         .from('ride_messages')
@@ -85,23 +106,13 @@ export default function ConversationsPanel({
         });
       }
 
-      let totalUnread = 0;
-      const mapped = orders.map((order) => {
-        const msgs = messagesByOrder[order.id] || [];
-        const lastMessage = msgs.length > 0 ? msgs[0] : null;
-        let lastReadAt = 0;
-        try {
-          const saved = localStorage.getItem(`mazar_chat_last_read_${order.id}`);
-          if (saved) lastReadAt = new Date(saved).getTime();
-        } catch (_) {}
+      // Group all trips & messages into ONE unified conversation per partner person
+      const groupsMap = new Map();
 
-        const unreadCount = msgs.filter((m) => {
-          const isFromOther = m.sender_role !== role;
-          const msgTime = m.created_at ? new Date(m.created_at).getTime() : 0;
-          return isFromOther && msgTime > lastReadAt;
-        }).length;
-
-        totalUnread += unreadCount;
+      orders.forEach((order) => {
+        const partnerKey = role === 'driver'
+          ? String(order.customer_id || order.id)
+          : String(order.drivers?.user_id || order.driver_id || order.id);
 
         const partnerName = role === 'driver'
           ? (order.users?.full_name || 'معتمر كريم')
@@ -117,26 +128,65 @@ export default function ConversationsPanel({
 
         const vehicleType = role === 'pilgrim' ? (order.drivers?.vehicle_type || '') : '';
 
+        if (!groupsMap.has(partnerKey)) {
+          groupsMap.set(partnerKey, {
+            partnerKey,
+            latestOrderId: order.id,
+            orderIds: [order.id],
+            createdAt: order.created_at,
+            pickup: order.pickup_address,
+            dropoff: order.dropoff_address,
+            status: order.status,
+            totalAmount: order.total_amount,
+            partnerName,
+            partnerPhone,
+            otherUserId,
+            vehicleType,
+          });
+        } else {
+          const existing = groupsMap.get(partnerKey);
+          existing.orderIds.push(order.id);
+          if (!existing.partnerPhone && partnerPhone) existing.partnerPhone = partnerPhone;
+          if (!existing.otherUserId && otherUserId) existing.otherUserId = otherUserId;
+          if (!existing.vehicleType && vehicleType) existing.vehicleType = vehicleType;
+        }
+      });
+
+      let totalUnread = 0;
+      const unified = Array.from(groupsMap.values()).map((group) => {
+        const allMsgs = [];
+        group.orderIds.forEach((oid) => {
+          const list = messagesByOrder[oid];
+          if (list && list.length > 0) {
+            allMsgs.push(...list);
+          }
+        });
+
+        allMsgs.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+        const lastMessage = allMsgs.length > 0 ? allMsgs[0] : null;
+        const lastReadAt = getPartnerLastReadMs(group.partnerKey, group.orderIds);
+
+        const unreadCount = allMsgs.filter((m) => {
+          const isFromOther = m.sender_role !== role;
+          const msgTime = m.created_at ? new Date(m.created_at).getTime() : 0;
+          return isFromOther && msgTime > lastReadAt;
+        }).length;
+
+        totalUnread += unreadCount;
+
         return {
-          orderId: order.id,
-          createdAt: order.created_at,
-          pickup: order.pickup_address,
-          dropoff: order.dropoff_address,
-          status: order.status,
-          totalAmount: order.total_amount,
-          partnerName,
-          partnerPhone,
-          otherUserId,
-          vehicleType,
+          ...group,
+          tripCount: group.orderIds.length,
           lastMessage,
-          messageCount: msgs.length,
+          messageCount: allMsgs.length,
           unreadCount,
-          sortTime: new Date(lastMessage?.created_at || order.created_at).getTime(),
+          sortTime: new Date(lastMessage?.created_at || group.createdAt).getTime(),
         };
       });
 
-      mapped.sort((a, b) => b.sortTime - a.sortTime);
-      setConversations(mapped);
+      unified.sort((a, b) => b.sortTime - a.sortTime);
+      setConversations(unified);
       if (onUnreadTotalChange) onUnreadTotalChange(totalUnread);
     } finally {
       setIsLoading(false);
@@ -177,25 +227,25 @@ export default function ConversationsPanel({
   };
 
   return (
-    <div className="space-y-6 max-w-5xl mx-auto pb-10" dir="rtl">
+    <div className="w-full max-w-5xl mx-auto space-y-5 pb-10 min-w-0 overflow-x-hidden" dir="rtl">
       {/* Header */}
-      <div className="bg-white p-6 rounded-3xl shadow-sm border border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-black text-gray-800 flex items-center gap-2.5">
-            <MessageCircle className="text-orange-500" size={28} />
-            {role === 'driver' ? 'محادثاتي مع المعتمرين' : 'محادثاتي مع السائقين'}
+      <div className="bg-white p-4 sm:p-6 rounded-3xl shadow-sm border border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4 w-full min-w-0">
+        <div className="min-w-0">
+          <h2 className="text-xl sm:text-2xl font-black text-gray-800 flex items-center gap-2.5">
+            <MessageCircle className="text-orange-500 shrink-0" size={26} />
+            <span className="truncate">{role === 'driver' ? 'محادثاتي مع المعتمرين' : 'محادثاتي مع السائقين'}</span>
           </h2>
-          <p className="text-gray-500 text-sm font-bold mt-1">
+          <p className="text-gray-500 text-xs sm:text-sm font-bold mt-1">
             {role === 'driver'
-              ? 'جميع محادثاتك السابقة والحالية مع المعتمرين في رحلاتك'
-              : 'راجع محادثاتك السابقة وتواصل مباشرة مع السائقين في أي رحلة'}
+              ? 'محادثة موحدة لكل معتمر تجمع جميع رسائلكم عبر كل الرحلات'
+              : 'محادثة موحدة لكل سائق تجمع جميع رسائلكم السابقة والحالية'}
           </p>
         </div>
         <button
           type="button"
           onClick={loadConversations}
           disabled={isLoading}
-          className="flex items-center justify-center gap-2 bg-orange-50 hover:bg-orange-100 text-orange-600 font-black px-4 py-2.5 rounded-2xl text-sm transition border border-orange-200 shrink-0"
+          className="flex items-center justify-center gap-2 bg-orange-50 hover:bg-orange-100 text-orange-600 font-black px-4 py-2.5 rounded-2xl text-sm transition border border-orange-200 shrink-0 w-full sm:w-auto"
         >
           <RefreshCw size={16} className={isLoading ? 'animate-spin' : ''} />
           تحديث المحادثات
@@ -209,8 +259,8 @@ export default function ConversationsPanel({
       )}
 
       {/* Search & Filter */}
-      <div className="bg-white p-4 rounded-3xl shadow-sm border border-gray-100 space-y-3">
-        <div className="relative">
+      <div className="bg-white p-4 rounded-3xl shadow-sm border border-gray-100 space-y-3 w-full min-w-0">
+        <div className="relative w-full">
           <Search size={18} className="absolute right-4 top-1/2 -translate-y-1/2 text-gray-400" />
           <input
             type="text"
@@ -230,7 +280,7 @@ export default function ConversationsPanel({
               key={chip.id}
               type="button"
               onClick={() => setFilterMode(chip.id)}
-              className={`px-4 py-1.5 rounded-xl text-xs font-black transition ${
+              className={`px-3.5 py-1.5 rounded-xl text-xs font-black transition ${
                 filterMode === chip.id
                   ? 'bg-orange-500 text-white shadow-xs'
                   : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
@@ -244,12 +294,12 @@ export default function ConversationsPanel({
 
       {/* List */}
       {isLoading ? (
-        <div className="bg-white rounded-3xl p-16 text-center shadow-sm border border-gray-100 space-y-3">
+        <div className="bg-white rounded-3xl p-12 sm:p-16 text-center shadow-sm border border-gray-100 space-y-3 w-full">
           <div className="w-10 h-10 border-4 border-orange-500 border-t-transparent rounded-full animate-spin mx-auto" />
           <p className="text-sm font-bold text-gray-500">جاري تحميل المحادثات...</p>
         </div>
       ) : filtered.length === 0 ? (
-        <div className="bg-white rounded-3xl p-14 text-center shadow-sm border border-gray-100 border-dashed space-y-3">
+        <div className="bg-white rounded-3xl p-10 sm:p-14 text-center shadow-sm border border-gray-100 border-dashed space-y-3 w-full">
           <div className="w-16 h-16 bg-orange-50 text-orange-500 rounded-full flex items-center justify-center mx-auto">
             <MessageCircle size={32} />
           </div>
@@ -261,19 +311,19 @@ export default function ConversationsPanel({
           </p>
         </div>
       ) : (
-        <div className="grid gap-4">
+        <div className="flex flex-col gap-3.5 w-full min-w-0">
           {filtered.map((conv) => {
             const st = STATUS_LABELS[conv.status] || { text: conv.status, cls: 'bg-gray-100 text-gray-600' };
             return (
               <div
-                key={conv.orderId}
-                className={`bg-white rounded-3xl p-5 shadow-sm border transition hover:shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                key={conv.partnerKey}
+                className={`w-full min-w-0 max-w-full overflow-hidden bg-white rounded-3xl p-4 sm:p-5 shadow-sm border transition hover:shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 ${
                   conv.unreadCount > 0 ? 'border-orange-300 ring-2 ring-orange-100' : 'border-gray-100'
                 }`}
               >
-                <div className="flex items-start gap-4 flex-1 min-w-0">
+                <div className="flex items-start gap-3 flex-1 min-w-0 w-full overflow-hidden">
                   <div className="relative shrink-0">
-                    <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-orange-500 to-red-500 text-white flex items-center justify-center font-black text-lg shadow-sm">
+                    <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-gradient-to-br from-orange-500 to-red-500 text-white flex items-center justify-center font-black text-lg shadow-sm">
                       {conv.partnerName ? conv.partnerName[0] : 'م'}
                     </div>
                     {conv.unreadCount > 0 && (
@@ -283,28 +333,33 @@ export default function ConversationsPanel({
                     )}
                   </div>
 
-                  <div className="flex-1 min-w-0 space-y-1.5">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="font-black text-base text-gray-900 truncate">
+                  <div className="flex-1 min-w-0 overflow-hidden space-y-1.5">
+                    <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                      <h3 className="font-black text-sm sm:text-base text-gray-900 truncate max-w-full">
                         {conv.partnerName}
                       </h3>
-                      <span className={`text-[10px] font-black px-2.5 py-0.5 rounded-full ${st.cls}`}>
+                      <span className={`text-[10px] font-black px-2 py-0.5 rounded-full shrink-0 ${st.cls}`}>
                         {st.text}
                       </span>
+                      {conv.tripCount > 1 && (
+                        <span className="text-[10px] bg-orange-100 text-orange-700 font-black px-2 py-0.5 rounded-full shrink-0">
+                          {conv.tripCount} رحلات
+                        </span>
+                      )}
                       {conv.vehicleType && (
-                        <span className="text-[10px] bg-gray-100 text-gray-600 font-bold px-2 py-0.5 rounded-full flex items-center gap-1">
-                          <Car size={11} /> {conv.vehicleType}
+                        <span className="text-[10px] bg-gray-100 text-gray-600 font-bold px-2 py-0.5 rounded-full inline-flex items-center gap-1 shrink-0 max-w-full truncate">
+                          <Car size={11} className="shrink-0" /> {conv.vehicleType}
                         </span>
                       )}
                     </div>
 
-                    <p className="text-xs text-gray-500 font-bold flex items-center gap-1.5 truncate">
+                    <p className="text-xs text-gray-500 font-bold flex items-center gap-1.5 min-w-0 w-full">
                       <MapPin size={13} className="text-red-500 shrink-0" />
-                      <span className="truncate">من {conv.pickup} ← إلى {conv.dropoff}</span>
+                      <span className="truncate flex-1 min-w-0">من {conv.pickup} ← إلى {conv.dropoff}</span>
                     </p>
 
-                    <div className="bg-orange-50/60 border border-orange-100/80 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
-                      <p className="text-xs font-bold text-gray-700 truncate">
+                    <div className="w-full min-w-0 overflow-hidden bg-orange-50/60 border border-orange-100/80 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-gray-700 truncate flex-1 min-w-0">
                         {conv.lastMessage
                           ? `${conv.lastMessage.sender_role === role ? 'أنت: ' : ''}${conv.lastMessage.message}`
                           : 'لا توجد رسائل مسجلة بعد — اضغط لبدء المحادثة'}
@@ -317,28 +372,33 @@ export default function ConversationsPanel({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
                   <button
                     type="button"
                     onClick={() =>
                       onOpenChat({
-                        orderId: conv.orderId,
+                        orderId: conv.latestOrderId,
+                        orderIds: conv.orderIds,
+                        partnerKey: conv.partnerKey,
                         otherUserId: conv.otherUserId,
                         otherUserName: conv.partnerName,
-                        tripSummary: `${conv.pickup} ← ${conv.dropoff}`,
+                        tripSummary:
+                          conv.tripCount > 1
+                            ? `آخر رحلة: ${conv.pickup} ← ${conv.dropoff} (${conv.tripCount} رحلات)`
+                            : `${conv.pickup} ← ${conv.dropoff}`,
                       })
                     }
-                    className="flex-1 sm:flex-initial bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 text-white font-black px-5 py-3 rounded-2xl text-xs shadow-sm transition flex items-center justify-center gap-2"
+                    className="flex-1 sm:flex-initial bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 text-white font-black px-4 sm:px-5 py-3 rounded-2xl text-xs shadow-sm transition flex items-center justify-center gap-2 min-w-0"
                   >
-                    <MessageCircle size={16} />
-                    <span>{conv.unreadCount > 0 ? `فتح المحادثة (${conv.unreadCount})` : 'فتح المحادثة'}</span>
+                    <MessageCircle size={16} className="shrink-0" />
+                    <span className="truncate">{conv.unreadCount > 0 ? `فتح المحادثة (${conv.unreadCount})` : 'فتح المحادثة'}</span>
                   </button>
                   {conv.partnerPhone && (
                     <a
                       href={`https://wa.me/${conv.partnerPhone.replace(/\D/g, '')}`}
                       target="_blank"
                       rel="noreferrer"
-                      className="bg-[#25D366] hover:bg-[#1eb855] text-white p-3 rounded-2xl transition shadow-sm"
+                      className="bg-[#25D366] hover:bg-[#1eb855] text-white p-3 rounded-2xl transition shadow-sm shrink-0"
                       title="مراسلة عبر واتساب"
                     >
                       <Phone size={16} />

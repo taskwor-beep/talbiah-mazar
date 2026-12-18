@@ -82,6 +82,9 @@ CREATE POLICY "Driver offers delete access" ON public.driver_offers FOR DELETE U
 DROP POLICY IF EXISTS "Driver packages delete access" ON public.driver_packages;
 CREATE POLICY "Driver packages delete access" ON public.driver_packages FOR DELETE USING (true);
 
+DROP POLICY IF EXISTS "Orders delete access" ON public.orders;
+CREATE POLICY "Orders delete access" ON public.orders FOR DELETE USING (true);
+
 -- 8. Performance Indexes
 CREATE INDEX IF NOT EXISTS idx_driver_settlements_driver_id ON public.driver_settlements(driver_id);
 CREATE INDEX IF NOT EXISTS idx_driver_settlements_status ON public.driver_settlements(status);

@@ -4,7 +4,7 @@ import {
   Navigation2, Home, Search as SearchIcon, Settings, Wallet, Download, 
   Bell, ChevronDown, Check, Building, ShieldCheck, AlertCircle, Calendar, 
   RefreshCw, Phone, MessageCircle, Car, Info, Sparkles, CheckCircle, ArrowRight, ExternalLink,
-  Pencil, Save, X, Mail, Star, FileText
+  Pencil, Save, X, Mail, Star, FileText, Trash2
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { supabase, SUPABASE_URL } from '../lib/supabase';
@@ -327,6 +327,25 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     }
   };
 
+  const getDeletedOrderIds = (uid) => {
+    try {
+      const raw = localStorage.getItem(`mazar_deleted_orders_${uid || 'guest'}`);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const addDeletedOrderIds = (uid, ids) => {
+    try {
+      const current = new Set(getDeletedOrderIds(uid));
+      (ids || []).forEach((id) => {
+        if (id) current.add(id);
+      });
+      localStorage.setItem(`mazar_deleted_orders_${uid || 'guest'}`, JSON.stringify(Array.from(current)));
+    } catch (_) {}
+  };
+
   const fetchPastTrips = async () => {
     setIsLoadingTrips(true);
     try {
@@ -365,13 +384,117 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
         .order('created_at', { ascending: false });
 
       if (data && !error) {
-        setPastTrips(data);
+        const deletedSet = new Set(getDeletedOrderIds(resolvedCustomerId));
+        const visibleTrips = data.filter((o) => !deletedSet.has(o.id));
+        setPastTrips(visibleTrips);
         pilgrimOrderIdsRef.current = data.map((o) => o.id);
       }
     } catch (err) {
       console.error('Failed to load past trips:', err);
     } finally {
       setIsLoadingTrips(false);
+    }
+  };
+
+  const handleDeletePastTrip = async (trip) => {
+    if (!trip?.id) return;
+    if (['accepted', 'picking_up', 'in_transit'].includes(trip.status)) {
+      return toast.error('لا يمكن حذف رحلة جارية حالياً، يمكنك إنهاؤها أو إلغاؤها أولاً.');
+    }
+    if (!window.confirm('هل أنت متأكد من حذف هذا العرض/الرحلة من سجلك؟')) return;
+
+    const resolvedCustomerId = propUserId || userId || localStorage.getItem('userId');
+    try {
+      let deletedInDb = false;
+      if (resolvedCustomerId) {
+        const { data: delRows, error: delErr } = await supabase
+          .from('orders')
+          .delete()
+          .eq('id', trip.id)
+          .eq('customer_id', resolvedCustomerId)
+          .select('id');
+        if (!delErr && Array.isArray(delRows) && delRows.length > 0) {
+          deletedInDb = true;
+        }
+      }
+
+      if (!deletedInDb && ['pending', 'pending_driver_approval', 'driver_offered'].includes(trip.status)) {
+        await supabase.from('orders').update({ status: 'cancelled' }).eq('id', trip.id);
+      }
+
+      if (trip.id === currentOrderId) {
+        lastOrderStatusRef.current = null;
+        setRideStatus('idle');
+        setOfferedRide(null);
+        setCurrentOrderId(null);
+        setDriverLiveCoords(null);
+        setPendingPayment(null);
+        localStorage.removeItem('mazar_active_order_id');
+        localStorage.removeItem('mazar_pending_chargily_order_id');
+        localStorage.removeItem('mazar_chargily_checkout_id');
+        localStorage.removeItem('mazar_chargily_checkout_url');
+      }
+
+      addDeletedOrderIds(resolvedCustomerId, [trip.id]);
+      setPastTrips((prev) => prev.filter((t) => t.id !== trip.id));
+      notifyLocalTabs('order-updated', { orderId: trip.id });
+      toast.success('تم حذف العرض من سجلك بنجاح 🗑️');
+    } catch (err) {
+      toast.error('تعذر حذف العرض: ' + (err.message || 'خطأ غير متوقع'));
+    }
+  };
+
+  const handleClearPastTrips = async () => {
+    const deletable = pastTrips.filter((t) => !['accepted', 'picking_up', 'in_transit'].includes(t.status));
+    if (deletable.length === 0) {
+      return toast('لا توجد عروض أو رحلات منتهية قابلة للحذف حالياً');
+    }
+    if (!window.confirm(`هل تريد حذف جميع العروض والرحلات السابقة (${deletable.length}) من سجلك؟`)) return;
+
+    const resolvedCustomerId = propUserId || userId || localStorage.getItem('userId');
+    const deletableIds = deletable.map((t) => t.id);
+    try {
+      let deletedInDb = false;
+      if (resolvedCustomerId) {
+        const { data: delRows, error: delErr } = await supabase
+          .from('orders')
+          .delete()
+          .in('id', deletableIds)
+          .eq('customer_id', resolvedCustomerId)
+          .select('id');
+        if (!delErr && Array.isArray(delRows) && delRows.length > 0) {
+          deletedInDb = true;
+        }
+      }
+
+      if (!deletedInDb) {
+        const openIds = deletable
+          .filter((t) => ['pending', 'pending_driver_approval', 'driver_offered'].includes(t.status))
+          .map((t) => t.id);
+        if (openIds.length > 0) {
+          await supabase.from('orders').update({ status: 'cancelled' }).in('id', openIds);
+        }
+      }
+
+      if (currentOrderId && deletableIds.includes(currentOrderId)) {
+        lastOrderStatusRef.current = null;
+        setRideStatus('idle');
+        setOfferedRide(null);
+        setCurrentOrderId(null);
+        setDriverLiveCoords(null);
+        setPendingPayment(null);
+        localStorage.removeItem('mazar_active_order_id');
+        localStorage.removeItem('mazar_pending_chargily_order_id');
+        localStorage.removeItem('mazar_chargily_checkout_id');
+        localStorage.removeItem('mazar_chargily_checkout_url');
+      }
+
+      addDeletedOrderIds(resolvedCustomerId, deletableIds);
+      setPastTrips((prev) => prev.filter((t) => !deletableIds.includes(t.id)));
+      notifyLocalTabs('order-updated', {});
+      toast.success(`تم حذف ${deletable.length} عرض/رحلة من السجل بنجاح 🗑️`);
+    } catch (err) {
+      toast.error('تعذر حذف السجل: ' + (err.message || 'خطأ غير متوقع'));
     }
   };
 
@@ -895,7 +1018,9 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
         if (newlyReceived.length > 0) {
           const latest = newlyReceived[0];
-          const isOpenForThisOrder = chatTargetRef.current?.orderId === latest.order_id;
+          const isOpenForThisOrder =
+            chatTargetRef.current?.orderId === latest.order_id ||
+            (Array.isArray(chatTargetRef.current?.orderIds) && chatTargetRef.current.orderIds.includes(latest.order_id));
           setChatRefreshKey((k) => k + 1);
           if (!isOpenForThisOrder) {
             const title = `💬 رسالة جديدة من ${latest.sender_name || 'السائق'}`;
@@ -1470,7 +1595,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       </aside>
 
       {/* Main Area */}
-      <main className="flex-1 p-4 md:p-8 h-screen overflow-y-auto pb-24 md:pb-8">
+      <main className="flex-1 min-w-0 w-full p-4 md:p-8 h-screen overflow-y-auto overflow-x-hidden pb-24 md:pb-8">
         <div className="flex justify-between items-center mb-6 bg-white p-4 rounded-3xl shadow-sm border border-gray-100 md:hidden">
            <div className="flex items-center gap-2 cursor-pointer" onClick={onGoHome}>
              <img src="/logo-circle.png" alt="مزار" className="w-8 h-8 rounded-full shadow-sm object-cover" />
@@ -2160,7 +2285,18 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                   سجل كامل بجميع مشاويرك وزياراتك للمزارات الشريفة
                 </p>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2 sm:gap-3 flex-wrap">
+                {pastTrips.some((t) => !['accepted', 'picking_up', 'in_transit'].includes(t.status)) && (
+                  <button
+                    type="button"
+                    onClick={handleClearPastTrips}
+                    className="flex items-center gap-1.5 bg-red-50 hover:bg-red-100 text-red-600 font-bold px-3.5 py-2.5 rounded-2xl text-xs sm:text-sm transition border border-red-200"
+                    title="حذف العروض والرحلات السابقة"
+                  >
+                    <Trash2 size={15} />
+                    حذف السجل
+                  </button>
+                )}
                 <button 
                   type="button"
                   onClick={fetchPastTrips} 
@@ -2206,7 +2342,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                 </button>
               </div>
             ) : (
-              <div className="grid gap-4">
+              <div className="flex flex-col gap-4 w-full min-w-0">
                 {pastTrips.map((trip) => {
                   const tripDate = trip.created_at 
                     ? new Date(trip.created_at).toLocaleDateString('ar-DZ', { 
@@ -2302,7 +2438,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                             </div>
                           </div>
 
-                          <div className="pt-2 flex gap-2">
+                          <div className="pt-2 flex flex-wrap gap-2">
                             <button 
                               type="button"
                               onClick={() => {
@@ -2311,7 +2447,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                                 setActiveTab('book');
                                 toast.success('تم ملء تفاصيل الرحلة، يمكنك الآن إتمام الحجز!');
                               }}
-                              className="flex-1 bg-white hover:bg-orange-50 text-orange-600 border border-orange-200 font-bold py-2 px-3 rounded-xl text-xs transition flex items-center justify-center gap-1.5 shadow-2xs"
+                              className="flex-1 min-w-[110px] bg-white hover:bg-orange-50 text-orange-600 border border-orange-200 font-bold py-2 px-3 rounded-xl text-xs transition flex items-center justify-center gap-1.5 shadow-2xs"
                             >
                               <RefreshCw size={14} /> إعادة طلب
                             </button>
@@ -2338,6 +2474,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                                 type="button"
                                 onClick={() => setChatTarget({
                                   orderId: trip.id,
+                                  partnerKey: trip.drivers?.user_id || trip.driver_id,
                                   otherUserId: trip.drivers?.user_id,
                                   otherUserName: trip.drivers?.users?.full_name || 'السائق',
                                   tripSummary: `${trip.pickup_address} ← ${trip.dropoff_address}`,
@@ -2346,6 +2483,16 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
                                 title="فتح المحادثة مع السائق"
                               >
                                 <MessageCircle size={14} /> محادثة
+                              </button>
+                            )}
+                            {!['accepted', 'picking_up', 'in_transit'].includes(trip.status) && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeletePastTrip(trip)}
+                                className="bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 font-bold py-2 px-3 rounded-xl text-xs transition flex items-center justify-center gap-1 shrink-0"
+                                title="حذف هذا العرض"
+                              >
+                                <Trash2 size={14} /> حذف
                               </button>
                             )}
                             {trip.drivers?.users?.phone_number && (
@@ -2918,6 +3065,8 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
           setChatRefreshKey((k) => k + 1);
         }}
         orderId={chatTarget?.orderId}
+        orderIds={chatTarget?.orderIds}
+        partnerKey={chatTarget?.partnerKey}
         currentUserId={propUserId || userId || localStorage.getItem('userId')}
         currentUserName={userName}
         currentUserRole="pilgrim"
