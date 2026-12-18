@@ -461,6 +461,37 @@ export async function sendPushNotification({
       return { error };
     }
 
+    const res = responseData?.result;
+    const hasInvalidAliases = !!(res?.errors && !Array.isArray(res.errors) && res.errors.invalid_aliases);
+    const hasUnsubscribedArr = Array.isArray(res?.errors) &&
+      res.errors.some((e) => typeof e === 'string' && (e.includes('not subscribed') || e.includes('All included players')));
+    const hasUnsubscribedStr = typeof res?.errors === 'string' &&
+      (res.errors.includes('not subscribed') || res.errors.includes('All included players'));
+    const deliveredZero = !res?.id || res?.recipients === 0;
+
+    if (
+      (targetUserId || (Array.isArray(userIds) && userIds.length > 0)) &&
+      targetDriverId &&
+      !responseData?.fallbackUsed &&
+      (hasInvalidAliases || hasUnsubscribedArr || hasUnsubscribedStr || deliveredZero)
+    ) {
+      const { data: retryData } = await supabase.functions.invoke('send-push', {
+        body: {
+          title,
+          message,
+          targetUserId: null,
+          userIds: null,
+          targetDriverId: String(targetDriverId).trim(),
+          targetRole: allowRoleFallback ? targetRole : null,
+          broadcastAll: false,
+          allowRoleFallback: !!allowRoleFallback,
+          targetUrl: normalizeTargetUrl(targetUrl),
+          data: data || {},
+        },
+      });
+      if (retryData) return retryData;
+    }
+
     return responseData;
   } catch (err) {
     console.error('send-push failed:', err);

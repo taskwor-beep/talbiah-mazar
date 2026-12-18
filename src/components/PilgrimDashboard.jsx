@@ -422,6 +422,18 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
         await supabase.from('orders').update({ status: 'cancelled' }).eq('id', trip.id);
       }
 
+      if (trip.driver_id && ['pending_driver_approval', 'driver_offered'].includes(trip.status)) {
+        const dUserId = trip.drivers?.user_id || null;
+        sendPushNotification({
+          title: '⚠️ قام المعتمر بإلغاء المشوار',
+          message: `قام المعتمر ${userName || ''} بإلغاء الطلب (${trip.pickup_address} ← ${trip.dropoff_address}).`,
+          targetDriverId: trip.driver_id,
+          targetUserId: dUserId,
+          targetUrl: '/',
+          data: { orderId: trip.id, type: 'order_cancelled', urgent: true }
+        }).catch(() => {});
+      }
+
       if (trip.id === currentOrderId) {
         lastOrderStatusRef.current = null;
         setRideStatus('idle');
@@ -468,11 +480,22 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       }
 
       if (!deletedInDb) {
-        const openIds = deletable
-          .filter((t) => ['pending', 'pending_driver_approval', 'driver_offered'].includes(t.status))
-          .map((t) => t.id);
+        const openTrips = deletable.filter((t) => ['pending', 'pending_driver_approval', 'driver_offered'].includes(t.status));
+        const openIds = openTrips.map((t) => t.id);
         if (openIds.length > 0) {
           await supabase.from('orders').update({ status: 'cancelled' }).in('id', openIds);
+          openTrips.forEach((t) => {
+            if (t.driver_id) {
+              sendPushNotification({
+                title: '⚠️ قام المعتمر بإلغاء المشوار',
+                message: `قام المعتمر ${userName || ''} بإلغاء الطلب (${t.pickup_address} ← ${t.dropoff_address}).`,
+                targetDriverId: t.driver_id,
+                targetUserId: t.drivers?.user_id || null,
+                targetUrl: '/',
+                data: { orderId: t.id, type: 'order_cancelled', urgent: true }
+              }).catch(() => {});
+            }
+          });
         }
       }
 
@@ -1374,15 +1397,23 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       if (offeredRide) {
         setOfferedRide(prev => ({ ...prev, status: 'accepted', payment_method: 'cash', payment_status: 'pending' }));
         if (offeredRide.driver_id) {
-          supabase.from('drivers').select('user_id').eq('id', offeredRide.driver_id).maybeSingle().then(({ data: dUser }) => {
+          const directUserId = offeredRide.drivers?.user_id;
+          const sendAcceptPush = (dUserId) =>
             sendPushNotification({
               title: '🎉 وافق المعتمر على عرضك!',
               message: `وافق المعتمر ${userName || ''} على مشوارك بقيمة ${offeredRide.total_amount} د.ج (نقداً عند السائق). توجه لنقطة الانطلاق!`,
               targetDriverId: offeredRide.driver_id,
-              targetUserId: dUser?.user_id,
+              targetUserId: dUserId,
               targetUrl: '/'
             }).catch(console.error);
-          });
+
+          if (directUserId) {
+            sendAcceptPush(directUserId);
+          } else {
+            supabase.from('drivers').select('user_id').eq('id', offeredRide.driver_id).maybeSingle().then(({ data: dUser }) => {
+              sendAcceptPush(dUser?.user_id);
+            });
+          }
         }
       }
       toast.success('تم تأكيد المشوار بنجاح! سيتم الدفع نقداً عند السائق.', { id: 'cash-payment' });
@@ -1394,6 +1425,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
 
   const rejectOffer = async () => {
     const rejectedDriverId = offeredRide?.driver_id;
+    const directRejectedUserId = offeredRide?.drivers?.user_id;
     const { error } = await supabase.from('orders').update({ status: 'pending', driver_id: null, total_amount: 0 }).eq('id', currentOrderId);
     if (error) {
       toast.error('خطأ: ' + error.message);
@@ -1401,15 +1433,22 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     }
 
     if (rejectedDriverId) {
-      supabase.from('drivers').select('user_id').eq('id', rejectedDriverId).maybeSingle().then(({ data: dUser }) => {
+      const sendRejectPush = (dUserId) =>
         sendPushNotification({
           title: 'اعتذار عن قبول العرض',
           message: 'اعتذر المعتمر عن قبول عرض السعر المقترح، يمكنك تقديم عرض آخر إذا رغبت.',
           targetDriverId: rejectedDriverId,
-          targetUserId: dUser?.user_id,
+          targetUserId: dUserId,
           targetUrl: '/'
         }).catch(console.error);
-      });
+
+      if (directRejectedUserId) {
+        sendRejectPush(directRejectedUserId);
+      } else {
+        supabase.from('drivers').select('user_id').eq('id', rejectedDriverId).maybeSingle().then(({ data: dUser }) => {
+          sendRejectPush(dUser?.user_id);
+        });
+      }
     }
 
     lastOrderStatusRef.current = 'pending';
@@ -1431,23 +1470,45 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
       if (!window.confirm('السائق في طريقه إليك حالياً. هل أنت متأكد من إلغاء الطلب؟')) return;
     }
 
-    const targetDriverId = offeredRide?.driver_id;
-    const { error } = await supabase.from('orders').update({ status: 'cancelled' }).eq('id', currentOrderId);
+    const cancellingOrderId = currentOrderId;
+    const { data: cancelledOrder, error } = await supabase
+      .from('orders')
+      .update({ status: 'cancelled' })
+      .eq('id', cancellingOrderId)
+      .select('id, driver_id, pickup_address, dropoff_address, drivers(user_id)')
+      .maybeSingle();
+
     if (error) {
       toast.error('خطأ: ' + error.message);
       return;
     }
 
-    if (targetDriverId) {
-      supabase.from('drivers').select('user_id').eq('id', targetDriverId).maybeSingle().then(({ data: dUser }) => {
-        sendPushNotification({
-          title: '⚠️ قام المعتمر بإلغاء المشوار',
-          message: `قام المعتمر ${userName || ''} بإلغاء طلب المشوار. يمكنك استقبال طلبات أخرى.`,
-          targetDriverId: targetDriverId,
-          targetUserId: dUser?.user_id,
-          targetUrl: '/'
-        }).catch(console.error);
-      });
+    const resolvedDriverId = cancelledOrder?.driver_id || offeredRide?.driver_id || null;
+    let resolvedDriverUserId = cancelledOrder?.drivers?.user_id || offeredRide?.drivers?.user_id || null;
+
+    if (resolvedDriverId && !resolvedDriverUserId) {
+      try {
+        const { data: dUser } = await supabase
+          .from('drivers')
+          .select('user_id')
+          .eq('id', resolvedDriverId)
+          .maybeSingle();
+        resolvedDriverUserId = dUser?.user_id || null;
+      } catch (_) {}
+    }
+
+    if (resolvedDriverId || resolvedDriverUserId) {
+      const routeText = cancelledOrder?.pickup_address && cancelledOrder?.dropoff_address
+        ? ` (${cancelledOrder.pickup_address} ← ${cancelledOrder.dropoff_address})`
+        : '';
+      await sendPushNotification({
+        title: '⚠️ قام المعتمر بإلغاء المشوار',
+        message: `قام المعتمر ${userName || ''} بإلغاء طلب المشوار${routeText}. يمكنك استقبال طلبات أخرى الآن.`,
+        targetDriverId: resolvedDriverId,
+        targetUserId: resolvedDriverUserId,
+        targetUrl: '/',
+        data: { orderId: cancellingOrderId, type: 'order_cancelled', urgent: true }
+      }).catch(console.error);
     }
 
     lastOrderStatusRef.current = null;
@@ -1460,7 +1521,7 @@ export default function PilgrimDashboard({ userName: initialUserName, userId: pr
     localStorage.removeItem('mazar_pending_chargily_order_id');
     localStorage.removeItem('mazar_chargily_checkout_id');
     localStorage.removeItem('mazar_chargily_checkout_url');
-    notifyLocalTabs('order-updated', { orderId: currentOrderId });
+    notifyLocalTabs('order-updated', { orderId: cancellingOrderId });
     toast.success('تم إلغاء الطلب بنجاح.');
   };
 

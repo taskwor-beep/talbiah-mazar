@@ -252,11 +252,9 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
       return;
     }
 
-    if (activeRideRef.current && activeRideRef.current.status === 'driver_offered') {
-      const rejectedId = activeRideRef.current.id;
-      setRejectedOrders(prev => [...prev, rejectedId]);
-    } else if (activeRideRef.current && ['accepted', 'picking_up', 'in_transit'].includes(activeRideRef.current.status)) {
+    if (activeRideRef.current && ['driver_offered', 'accepted', 'picking_up', 'in_transit'].includes(activeRideRef.current.status)) {
       const previousActiveId = activeRideRef.current.id;
+      const previousStatus = activeRideRef.current.status;
       supabase.from('orders').select('status').eq('id', previousActiveId).maybeSingle().then(({ data: oCheck }) => {
         if (oCheck?.status === 'cancelled') {
           ringBellSafe('cancel');
@@ -272,6 +270,8 @@ export default function DriverDashboard({ userName, userId: propUserId, onLogout
             message: 'يمكنك استقبال طلبات جديدة الآن.',
             url: '/'
           });
+        } else if (previousStatus === 'driver_offered') {
+          setRejectedOrders(prev => (prev.includes(previousActiveId) ? prev : [...prev, previousActiveId]));
         }
       });
     }

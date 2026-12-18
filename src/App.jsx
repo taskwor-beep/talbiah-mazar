@@ -453,7 +453,7 @@ export default function App() {
               >
                 <Download size={20} />
                 <span>تحميل تطبيق مزار (APK للأندرويد)</span>
-                <span className="bg-white/20 text-[10px] px-2 py-0.5 rounded-full font-sans">v2.7</span>
+                <span className="bg-white/20 text-[10px] px-2 py-0.5 rounded-full font-sans">v2.8</span>
               </a>
               <button 
                 onClick={() => setIsOEMModalOpen(true)}
